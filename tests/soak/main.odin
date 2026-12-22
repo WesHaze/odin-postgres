@@ -9,6 +9,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import pg "postgres:client"
+import "postgres:codec"
 
 WORKERS :: 24
 CAPACITY :: 6
@@ -35,11 +36,16 @@ visit :: proc(columns: []pg.Column, cells: []pg.Cell, data: rawptr) -> bool {
 	return count.n < 8
 }
 
+count_bytes :: proc(chunk: []byte, data: rawptr) -> pg.Error {
+	(^int)(data)^ += len(chunk)
+	return nil
+}
+
 iteration :: proc(w: ^Worker) -> pg.Error {
 	c := pg.acquire(w.pool) or_return
 	defer pg.release(w.pool, c)
 	key := w.id + w.completed*WORKERS
-	switch key%5 {
+	switch key%11 {
 	case 0:
 		_ = pg.exec(c, "BEGIN") or_return
 		_ = pg.exec(c, "SET LOCAL application_name = 'soak'") or_return
@@ -66,6 +72,50 @@ iteration :: proc(w: ^Worker) -> pg.Error {
 			pg.scan_one(&r, &out) or_return
 			if out.id != v do return pg.Failure.Conversion
 		}
+	case 5:
+		wire, encoded := codec.encode(pg.Decimal{"-1234567890123456789.00100"})
+		if !encoded do return pg.Failure.Conversion
+		defer codec.free_binary(wire)
+		result := pg.query_binary(c, "SELECT $1 AS amount, $2::bigint AS id", wire, key) or_return
+		defer pg.destroy(&result)
+		out: struct {amount: pg.Decimal, id: int}
+		pg.scan_one(&result, &out) or_return
+		if out.amount.text != "-1234567890123456789.00100" || out.id != key do return pg.Failure.Conversion
+	case 6:
+		items := pg.pipeline(c, []pg.Command{
+			{sql = "SELECT 1/0"},
+			{sql = "SELECT 2", sync_after = true},
+			{sql = "SELECT 3"},
+		}) or_return
+		defer pg.destroy_outcomes(items)
+		e, ok := items[0].err.(pg.Server_Error)
+		if !ok || string(e.code[:]) != "22012" || items[1].err != pg.Error(pg.Failure.Pipeline_Aborted) do return pg.Failure.Protocol
+		if items[2].err != nil || items[2].result.rows != 1 || items[2].result.cells[0].text != "3" do return pg.Failure.State
+	case 7:
+		bytes := 0
+		rows := pg.copy_out(c, "COPY (SELECT generate_series(1,9)) TO STDOUT", count_bytes, &bytes) or_return
+		if rows != 9 || bytes != 18 do return pg.Failure.Row_Count
+	case 8:
+		pg.prepare(c, "leased", "SELECT $1::bigint AS id") or_return
+		result := pg.query_prepared_binary(c, "leased", key) or_return
+		defer pg.destroy(&result)
+		out: struct {id: int}
+		pg.scan_one(&result, &out) or_return
+		if out.id != key do return pg.Failure.Conversion
+		// DISCARD ALL must remove the named statement before the next lease.
+	case 9:
+		buf: [32]byte
+		channel := fmt.bprintf(buf[:], "soak_%d", w.id)
+		pg.listen(c, channel) or_return
+		pg.notify(c, channel, "received") or_return
+		event, found := pg.next_notification(c)
+		defer pg.destroy_notification(&event)
+		if !found || event.channel != channel || event.payload != "received" do return pg.Failure.Protocol
+	case 10:
+		results := pg.simple(c, "SELECT 1; SELECT 2") or_return
+		defer pg.destroy_outcomes(results)
+		if len(results) != 2 || results[0].result.rows != 1 || results[1].result.rows != 1 do return pg.Failure.Row_Count
+		if results[0].result.cells[0].text != "1" || results[1].result.cells[0].text != "2" do return pg.Failure.Protocol
 	}
 	return nil
 }
@@ -102,6 +152,7 @@ main :: proc() {
 		password = os.get_env("PG_TEST_PASSWORD", context.temp_allocator),
 		server_name = "db.example.test",
 		roots = &roots,
+		max_protocol_version = .V3_2,
 		min_connections = CAPACITY,
 		max_connections = CAPACITY,
 		acquire_timeout = 15*time.Second,

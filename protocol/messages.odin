@@ -27,7 +27,10 @@ begin :: proc(b: ^Buffer, kind: byte = 0) -> int {
 }
 
 finish :: proc(b: ^Buffer, pos: int) {
-	n := len(b) - pos
+	set32(b, pos, len(b)-pos)
+}
+
+set32 :: proc(b: ^Buffer, pos, n: int) {
 	for i in 0..<4 do b[pos+i] = byte(n >> uint(8*(3-i)))
 }
 
@@ -91,11 +94,8 @@ read_field :: proc(r: ^Reader) -> (data: []byte, is_null: bool) {
 }
 
 read_column :: proc(r: ^Reader) -> (name: string, oid: u32) {
-	name = read_string(r)
-	take(r, 6)
-	oid = u32(read32(r))
-	take(r, 6)
-	// The driver always requests text results.
-	if read16(r) != 0 do r.bad = true
-	return
+	// Compatibility helper for consumers that expect text only.
+	c := column(r)
+	if c.format != .Text do r.bad = true
+	return c.name, c.oid
 }

@@ -3,8 +3,10 @@ package transport
 import "core:crypto/cert_store"
 import "core:crypto/tls"
 import "core:net"
+import "./openssl"
 
 Socket :: struct {
+	external: openssl.Session,
 	tcp:        net.TCP_Socket,
 	secure:     ^tls.Socket,
 	deadline:   Deadline,
@@ -13,22 +15,27 @@ Socket :: struct {
 	io_timeout: bool,
 }
 
-upgrade :: proc(s: ^Socket, name: string, roots: ^cert_store.Store) -> bool {
-	request := "\x00\x00\x00\x08\x04\xd2\x16\x2f"
-	answer := make([]byte, 1)
-	defer delete(answer)
-	if !write_all(s, transmute([]byte)request) || !read_all(s, answer[:]) || answer[0] != 'S' || s.start != s.end do return false
+// Direct negotiation skips SSLRequest and requires the server to select the
+// PostgreSQL ALPN identifier before any startup or cancellation bytes are sent.
+upgrade :: proc(s: ^Socket, name: string, roots: ^cert_store.Store, cfg: openssl.Config = {}, direct := false) -> bool {
+	if !direct {
+		request := "\x00\x00\x00\x08\x04\xd2\x16\x2f"
+		if s.start != s.end || !write_all(s, transmute([]byte)request) do return false
+		if receive_some(s, s.buffer[:]) != 1 || s.buffer[0] != 'S' do return false
+	}
+	if cfg.lib != nil do return openssl.handshake(&s.external, s.tcp, name, cfg, direct)
 	socket := new(tls.Socket)
-	if tls.client_handshake(socket, s.tcp, name, roots) != nil {
+	if tls.client_handshake(socket, s.tcp, name, roots, []tls.Alpn_Protocols{.Postgresql}) != nil {
 		free(socket)
 		return false
 	}
 	s.secure = socket
-	return true
+	return !direct || socket.alpn_protocol == .Postgresql
 }
 
 close :: proc(s: ^Socket) {
 	stop_timer(&s.deadline)
+	openssl.close(&s.external)
 	if s.secure != nil {
 		tls.close(s.secure)
 		free(s.secure)
@@ -40,7 +47,11 @@ close :: proc(s: ^Socket) {
 
 write_all :: proc(s: ^Socket, data: []byte) -> bool {
 	for rest := data; len(rest) > 0; {
-		if s.secure != nil {
+		if s.external.handle != nil {
+			n := openssl.write(&s.external, rest)
+			if n <= 0 do return false
+			rest = rest[n:]
+		} else if s.secure != nil {
 			n, err := tls.send(s.secure, rest)
 			if err == net.TCP_Send_Error.Timeout do s.io_timeout = true
 			if err != nil || n <= 0 do return false
@@ -80,6 +91,7 @@ read_all :: proc(s: ^Socket, data: []byte) -> bool {
 
 @(private)
 receive_some :: proc(s: ^Socket, data: []byte) -> int {
+	if s.external.handle != nil do return openssl.read(&s.external, data)
 	if s.secure != nil {
 		n, err := tls.recv(s.secure, data)
 		if err == net.TCP_Recv_Error.Timeout do s.io_timeout = true

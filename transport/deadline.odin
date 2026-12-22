@@ -23,6 +23,7 @@ Dial :: struct {
 
 @(private)
 dial :: proc(host: string, port: int, peer: net.Endpoint) -> (net.TCP_Socket, bool) {
+	if local(host) do return dial_local(host, port)
 	if peer.address != nil {
 		fd, err := net.dial_tcp_from_endpoint(peer)
 		return fd, err == nil

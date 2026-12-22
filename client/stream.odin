@@ -12,9 +12,21 @@ Stream :: struct {
 }
 
 stream_connection :: proc(c: ^Connection, sql: string, visit: Row_Proc, data: rawptr, args: ..Param) -> (int, Error) {
+	return stream_rows(c, sql, visit, data, args, false)
+}
+
+stream_binary :: proc(target: Executor, sql: string, visit: Row_Proc, data: rawptr, args: ..Param) -> (int, Error) {
+	c, err := borrow(target)
+	if err != nil do return 0, err
+	defer return_lease(target, c)
+	return stream_rows(c, sql, visit, data, args, true)
+}
+
+@(private)
+stream_rows :: proc(c: ^Connection, sql: string, visit: Row_Proc, data: rawptr, args: []Param, binary: bool) -> (int, Error) {
 	if visit == nil do return 0, Failure.Invalid_Parameter
 	stream := Stream{visit = visit, data = data}
-	res, err := run(c, sql, args, true, &stream)
+	res, err := run(c, sql, args, true, &stream, binary)
 	defer destroy(&res)
 	return stream.delivered, err
 }

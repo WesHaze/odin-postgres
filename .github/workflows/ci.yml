@@ -39,9 +39,14 @@ jobs:
           (Get-ChildItem $dest -Recurse -File -Filter $bin | Select-Object -First 1).DirectoryName >> $env:GITHUB_PATH
       - name: Check examples and run unit tests
         run: node scripts/test.mjs
+      - name: Check benchmark aggregation and mismatched results
+        run: node --test benchmarks/samples.test.mjs
       - name: Run Docker integration tests
         if: runner.os == 'Linux'
         run: node scripts/test.mjs 15 16 17 18 19
+      - name: Compare Odin results with libpq
+        if: runner.os == 'Linux'
+        run: ODIN_LINUX_TAR="$RUNNER_TEMP/nightly.tar.gz" node scripts/differential.mjs
       - name: Run three million generated parser cases under AddressSanitizer
         if: runner.os == 'Linux'
         run: odin test tests -collection:postgres=. -debug -sanitize:address -define:ODIN_TEST_INLINE=true -define:PG_FUZZ_CASES=1000000 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true

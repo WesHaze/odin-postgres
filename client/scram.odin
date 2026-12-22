@@ -1,31 +1,63 @@
 package client
 
 import "core:crypto"
-import "core:crypto/hash"
-import "core:crypto/hmac"
-import "core:crypto/pbkdf2"
-import "core:encoding/base64"
+import "core:crypto/legacy/md5"
+import "core:encoding/hex"
 import "core:fmt"
-import "core:strconv"
-import "core:strings"
+import "../conninfo"
 import p "../protocol"
+import "../protocol/scram"
 
 @(private)
 Scram :: struct {
-	stage:     int,
-	nonce:     string,
-	first:     string,
-	signature: [32]byte,
+	client: scram.Client,
+	plus: bool,
 }
 
-// PostgreSQL uses the startup user, so the SCRAM username is empty.
+// Only available over verified TLS and by explicit request.
 @(private)
-authenticate :: proc(c: ^Connection, a: ^Scram, code: int, r: ^p.Reader, password: string) -> Error {
+legacy_password :: proc(cfg: Config, salt: []byte) -> string {
+	ctx: md5.Context
+	digest: [16]byte
+	defer crypto.zero_explicit(&digest, 16)
+	md5.init(&ctx)
+	md5.update(&ctx, transmute([]byte)cfg.password)
+	md5.update(&ctx, transmute([]byte)cfg.user)
+	md5.final(&ctx, digest[:])
+	inner := hex.encode(digest[:])
+	defer crypto.zero_explicit(raw_data(inner), len(inner))
+	md5.init(&ctx)
+	md5.update(&ctx, inner)
+	md5.update(&ctx, salt)
+	md5.final(&ctx, digest[:])
+	return fmt.aprintf("md5%s", string(hex.encode(digest[:])))
+}
+
+@(private)
+authenticate :: proc(c: ^Connection, a: ^Scram, code: int, r: ^p.Reader, cfg: Config) -> Error {
+	if c.auth_method == .Password || c.auth_method == .MD5 do return Failure.Authentication
 	b := &c.output
 	switch code {
+	case 3, 5:
+		if a.client.stage != .Initial || cfg.password == "" || cfg.disable_tls || cfg.channel_binding == .Require do return Failure.Authentication
+		method := Auth_Method.Password if code == 3 else Auth_Method.MD5
+		if !conninfo.permits(cfg.require_auth, method) do return Failure.Authentication
+		// An exclusion list can narrow the default policy, never enable a
+		// password challenge that the caller did not explicitly opt into.
+		opt_in := cfg.allow_password if code == 3 else cfg.allow_md5
+		if !opt_in && (cfg.require_auth.exclude || method not_in cfg.require_auth.methods) do return Failure.Unsupported
+		if code == 3 && !p.done(r^) || code == 5 && len(r.data) != 4 do return Failure.Protocol
+		password := cfg.password
+		if code == 5 do password = legacy_password(cfg, r.data)
+		p.cstring_message(b, 'p', password)
+		bytes := b[:]
+		defer crypto.zero_explicit(raw_data(bytes), len(bytes))
+		c.auth_method = method
+		return send(c)
 	case 10:
-		if a.stage != 0 || password == "" do return Failure.Authentication
-		found, terminated := false, false
+		if a.client.stage != .Initial || cfg.password == "" do return Failure.Authentication
+		if !conninfo.permits(cfg.require_auth, .SCRAM) do return Failure.Authentication
+		found, plus, terminated := false, false, false
 		for len(r.data) > 0 && !r.bad {
 			method := p.read_string(r)
 			if method == "" {
@@ -33,58 +65,35 @@ authenticate :: proc(c: ^Connection, a: ^Scram, code: int, r: ^p.Reader, passwor
 				break
 			}
 			if method == "SCRAM-SHA-256" do found = true
+			if method == "SCRAM-SHA-256-PLUS" do plus = true
 		}
 		if !terminated || !p.done(r^) do return Failure.Protocol
-		if !found do return Failure.Unsupported
-		random: [18]byte
-		crypto.rand_bytes(random[:])
-		a.nonce = base64.encode(random[:])
-		a.first = fmt.aprintf("n=,r=%s", a.nonce)
-		first := fmt.aprintf("n,,%s", a.first)
+		if plus && cfg.disable_tls do return Failure.Authentication
+		tls := &c.socket.external
+		support := tls.length > 0 && cfg.channel_binding != .Disable
+		a.plus = plus && support
+		if cfg.channel_binding == .Require && !a.plus do return Failure.Authentication
+		if !a.plus && !found do return Failure.Unsupported
+		digest: []byte
+		if a.plus do digest = tls.digest[:tls.length]
+		first := scram.first(&a.client, digest, support)
 		pos := p.begin(b, 'p')
-		p.put_string(b, "SCRAM-SHA-256")
+		p.put_string(b, "SCRAM-SHA-256-PLUS" if a.plus else "SCRAM-SHA-256")
 		p.put32(b, len(first))
 		append(b, ..transmute([]byte)first)
 		p.finish(b, pos)
-		a.stage = 1
 		return send(c)
 	case 11:
-		if a.stage != 1 || len(r.data) > 8192 do return Failure.Authentication
-		challenge := string(r.data)
-		parts := strings.split(challenge, ",")
-		if len(parts) != 3 || !strings.has_prefix(parts[0], "r=") ||
-		   !strings.has_prefix(parts[1], "s=") || !strings.has_prefix(parts[2], "i=") {
-			return Failure.Authentication
-		}
-		nonce := parts[0][2:]
-		if !strings.has_prefix(nonce, a.nonce) || len(nonce) <= len(a.nonce) do return Failure.Authentication
-		salt, err := base64.decode(parts[1][2:])
-		count, ok := strconv.parse_int(parts[2][2:], 10)
-		if err != nil || len(salt) == 0 || !ok || count < 4096 || count > 1000000 do return Failure.Authentication
-		last := fmt.aprintf("c=biws,r=%s", nonce)
-		message := fmt.aprintf("%s,%s,%s", a.first, challenge, last)
-		salted, client, stored, server, proof: [32]byte
-		defer crypto.zero_explicit(&salted, 32)
-		defer crypto.zero_explicit(&client, 32)
-		defer crypto.zero_explicit(&server, 32)
-		pbkdf2.derive(.SHA256, transmute([]byte)password, salt, u32(count), salted[:])
-		hmac.sum(.SHA256, client[:], transmute([]byte)string("Client Key"), salted[:])
-		_ = hash.hash_bytes_to_buffer(.SHA256, client[:], stored[:])
-		hmac.sum(.SHA256, proof[:], transmute([]byte)message, stored[:])
-		for v, i in client do proof[i] ~= v
-		hmac.sum(.SHA256, server[:], transmute([]byte)string("Server Key"), salted[:])
-		hmac.sum(.SHA256, a.signature[:], transmute([]byte)message, server[:])
-		response := fmt.aprintf("%s,p=%s", last, base64.encode(proof[:]))
+		response, ok := scram.proof(&a.client, string(r.data), cfg.password)
+		if !ok do return Failure.Authentication
 		pos := p.begin(b, 'p')
 		append(b, ..transmute([]byte)response)
 		p.finish(b, pos)
-		a.stage = 2
 		return send(c)
 	case 12:
-		if a.stage != 2 || len(r.data) != 46 || string(r.data[:2]) != "v=" do return Failure.Authentication
-		sig, err := base64.decode(string(r.data[2:]))
-		if err != nil || crypto.compare_constant_time(a.signature[:], sig) != 1 do return Failure.Authentication
-		a.stage = 3
+		if !scram.verify(&a.client, string(r.data)) do return Failure.Authentication
+		c.auth_method = .SCRAM
+		c.channel_bound = a.plus
 		return nil
 	case:
 		return Failure.Unsupported

@@ -16,7 +16,7 @@ server_major :: proc(t: ^testing.T) {
 	if !testing.expect(t, query_err == nil && res.rows == 1) do return
 	version, ok := strconv.parse_int(res.cells[0].text)
 	expected, valid := strconv.parse_int(os.get_env("PG_TEST_MAJOR", context.temp_allocator))
-	testing.expect(t, ok && valid && version / 10000 == expected)
+	testing.expect(t, ok && valid && version / 10000 == expected && pg.server_version(c) == version)
 }
 
 @(test)

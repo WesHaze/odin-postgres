@@ -58,6 +58,16 @@ sleep_query :: proc(data: rawptr) {
 	_, w.err = pg.exec(w.conn, "SELECT pg_sleep(5)")
 }
 
+wait_for_sleep :: proc(t: ^testing.T, observer: ^pg.Connection, pid: string) {
+	start := time.tick_now()
+	for time.tick_since(start) < 2*time.Second {
+		n, check := pg.exec(observer, "SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event = 'PgSleep'", pid)
+		if check == nil && n == 1 do return
+		time.sleep(5*time.Millisecond)
+	}
+	testing.expect(t, false, "backend did not enter pg_sleep")
+}
+
 check_cancel :: proc(t: ^testing.T, cfg: pg.Config) {
 	c, err := pg.connect(cfg)
 	if !testing.expect(t, err == nil) do return
@@ -71,12 +81,7 @@ check_cancel :: proc(t: ^testing.T, cfg: pg.Config) {
 	testing.expect(t, pg.cancel(c) == pg.Error(pg.Failure.State))
 	w := Sleeper{conn = c}
 	th := thread.create_and_start_with_data(&w, sleep_query)
-	start := time.tick_now()
-	for time.tick_since(start) < 3*time.Second {
-		n, check := pg.exec(observer, "SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event = 'PgSleep'", id.cells[0].text)
-		if check == nil && n == 1 do break
-		time.sleep(5*time.Millisecond)
-	}
+	wait_for_sleep(t, observer, id.cells[0].text)
 	sent := pg.cancel(c)
 	thread.join(th)
 	thread.destroy(th)

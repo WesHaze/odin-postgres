@@ -1,16 +1,17 @@
 package main
 
 import "core:fmt"
-import "core:os"
+import ci "postgres:conninfo"
 import pg "postgres:client"
 
 main :: proc() {
-	cfg := pg.Config{
-		host     = os.get_env("PGHOST", context.temp_allocator),
-		user     = os.get_env("PGUSER", context.temp_allocator),
-		password = os.get_env("PGPASSWORD", context.temp_allocator),
-		database = os.get_env("PGDATABASE", context.temp_allocator),
+	options, parse_err := ci.load()
+	if parse_err != .None {
+		fmt.eprintln("Invalid connection settings", parse_err)
+		return
 	}
+	defer ci.destroy(options)
+	cfg := pg.config_from_options(options)
 	cfg.max_connections = 8
 	pool, err := pg.pool_create(cfg)
 	if err != nil {

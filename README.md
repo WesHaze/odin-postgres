@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/WesHaze/odin-postgres/actions/workflows/ci.yml/badge.svg)](https://github.com/WesHaze/odin-postgres/actions/workflows/ci.yml)
 
-A synchronous PostgreSQL client for Odin with a thread-safe connection pool. It speaks wire protocol 3.0 directly using Odin's core packages. No libpq or C bindings are required.
+A native PostgreSQL protocol 3.0 and 3.2 client for Odin with a thread-safe pool, synchronous calls and optional asynchronous workers. The default build uses Odin core packages and needs no libpq installation.
 
-**Preview** · Tested against PostgreSQL 15–19. See [coverage and limitations](COVERAGE.md) before deploying.
+**Preview** · Tested against PostgreSQL 15–19. See [coverage and limitations](COVERAGE.md) and [remaining libpq work](COVERAGE.md#remaining-libpq-work).
 
 ## Getting started
 
@@ -16,7 +16,31 @@ cd odin-postgres
 odin run examples/basic -collection:postgres=.
 ```
 
-Set `PGHOST`, `PGUSER`, `PGPASSWORD` and optionally `PGDATABASE` in the environment for the [example](examples/basic/main.odin). Use a DNS name matching the server certificate. The library itself takes explicit configuration.
+Both the [pool example](examples/basic/main.odin) and [COPY and pipeline example](examples/features/main.odin) read standard PostgreSQL settings with `ci.load()`. Set `PGHOST`, `PGUSER` and `PGDATABASE` as needed and supply a password file or `PGPASSWORD`. Use a DNS name matching the server certificate. Use explicit configuration or the connection-string helpers below.
+
+## Connection strings and failover
+
+```odin
+import ci "postgres:conninfo"
+import pg "postgres:client"
+
+open_session :: proc() -> (conn: ^pg.Connection, err: pg.Error) {
+	options, parse_err := ci.load("postgresql://db1.example.com,db2.example.com/app?target_session_attrs=read-write")
+	if parse_err != .None do return nil, pg.Failure.Invalid_Config
+	defer ci.destroy(options)
+	return pg.connect(pg.config_from_options(options))
+}
+```
+
+`ci.parse` accepts a URI or a keyword string without reading files or environment variables. `ci.parse_service` also accepts in-memory service file contents. `ci.load` applies [environment defaults, named services and password files](conninfo/README.md). Explicit options take precedence. For a pool, keep the options alive until after `pool_destroy`. A dedicated connection copies the settings it needs after startup. Supply trusted input only.
+
+The default protocol request is 3.0. Set `max_protocol_version = .V3_2` to negotiate 3.2 with a fallback to 3.0, or `min_protocol_version = .V3_2` to require it. Read `c.protocol_version` after opening the connection.
+
+Endpoints are tried in order. Each has its own connection timeout. `target_session_attrs` accepts `any`, `primary`, `standby`, `prefer-standby`, `read-write` and `read-only`. Authentication rejection stops failover. No submitted SQL is retried. On POSIX, use a socket directory such as `host=/var/run/postgresql sslmode=disable` for a local Unix socket.
+
+Server identity verification is on by default. Use `roots` or `sslrootcert` for a private CA. PostgreSQL 17 and later can skip SSLRequest with `sslnegotiation=direct` or `Config.direct_tls`. Both TLS adapters require the server to select the PostgreSQL ALPN identifier in direct mode. Cancellation follows the same negotiation policy.
+
+Set `require_auth=scram-sha-256` to reject a server that omits the password challenge or requests a different method. For channel binding or a client certificate, see the [optional OpenSSL 3 adapter](transport/openssl/README.md). Password and legacy MD5 challenges each require verified TLS and an explicit opt-in through `allow_password`, `allow_md5` or a positive [authentication list](conninfo/README.md#authentication-policy).
 
 ## Querying a pool
 
@@ -70,10 +94,11 @@ return show_user(pool, 42)
 
 ## Additional types
 
-Bind typed values directly and use the same types in fields passed to `pg.scan`. Wire values use text format. Copy borrowed data before destroying the result.
+Bind typed values directly and use the same types in fields passed to `pg.scan`. These APIs default to text format. Copy borrowed data before destroying the result.
 
 | PostgreSQL | Odin | Representation |
 | --- | --- | --- |
+| oid | `u32` | Unsigned 32-bit object identifier |
 | uuid | `pg.UUID` | `core:encoding/uuid.Identifier` |
 | date | `pg.Date` | `core:time/datetime.Date`, finite ISO years 0001–9999 |
 | timestamp | `pg.Timestamp` | `datetime.DateTime` with no timezone |
@@ -83,9 +108,11 @@ Bind typed values directly and use the same types in fields passed to `pg.scan`.
 | bigint[] | `[]i64` | One-dimensional, no NULL elements |
 | text[] | `pg.Text_Array` | One-dimensional `[]pg.Cell` with nullable elements |
 
-Time parameters reject sub-microsecond precision. Use ISO DateStyle for scanning. Use text for infinite timestamps, nonstandard array bounds and nested arrays. Arrays and the text inside JSON and decimal fields borrow result storage.
+Time parameters reject sub-microsecond precision. Use ISO DateStyle for scanning. Use text for infinite timestamps. Use binary results for nested arrays and nonstandard bounds. Arrays and the text inside JSON and decimal fields borrow result storage.
 
 ## Streaming
+
+Use `pg.stream` for text or `pg.stream_binary` for binary cells. Both use the same callback signature. Inspect each column's OID and format before decoding binary values.
 
 ```odin
 print_name :: proc(columns: []pg.Column, cells: []pg.Cell, data: rawptr) -> bool {
@@ -138,24 +165,96 @@ For manual cancellation, acquire a connection and run the query on it. From a se
 
 Set `statement_cache_capacity` to 1–1024 to enable a per-session LRU cache for parameterized SQL up to 64 KiB. Zero disables it. Repeated calls on one acquired connection or inside a transaction can reuse a prepared statement. Returning a connection to the pool still runs DISCARD ALL and clears the cache. Reserve statement names beginning with `odin_pg_` for the driver. If a plan becomes invalid the caller sees the error. The next explicit call reparses the statement.
 
+## Binary queries and COPY
+
+[Run the feature example](examples/features/main.odin) with `odin run examples/features -collection:postgres=.` using the connection environment above. It loads CSV into a temporary table, pipelines two commands, scans a binary result and streams CSV back out.
+
+- Pass a [codec](codec/README.md) value from `codec.encode` to any parameterized query. Keep its bytes until the call returns and use `codec.free_binary`. SQL NULL uses `pg.Param(nil)` or a typed `pg.Binary{oid = ..., is_null = true}`. Binary parameters bypass the automatic statement cache because their OIDs affect parsing.
+- Use `codec.encode_array` and `pg.Binary_Array` for [multidimensional arrays](codec/README.md#binary-arrays) with signed lower bounds and nullable elements.
+- Binary mode also supports exact `pg.Decimal`, `pg.Time_Of_Day`, `pg.Time_TZ` and `pg.Interval`. See [wire types and units](codec/README.md).
+- `pg.query_binary` requests binary output for all columns. Use `pg.scan` for supported destinations, `pg.Binary` for nullable raw bytes or `pg.Cell` for the raw payload. The bytes in `cell.text` can include zeros. Read the column's `format` and `oid` before interpreting them.
+- `pg.copy_in(target, sql, source, data)` calls `source(data)` for the next byte slice and error. An empty slice means EOF. A source error sends CopyFail. `pg.copy_out(target, sql, sink, data)` calls `sink(chunk, data)` with borrowed bytes, stops delivery on callback error and drains the response. Both return the server row count and an error. Use one COPY statement with STDIN or STDOUT. Callbacks run synchronously and cannot use the same session.
+- The [copybin package](copybin/README.md) reads and writes binary COPY streams independently of the connection. For transaction-scoped file-like data, see [large objects](largeobject/README.md).
+
+## Multiple commands
+
+```odin
+items := pg.pipeline(pool, []pg.Command{
+	{sql = "SELECT $1::int AS n", args = []pg.Param{i32(7)}},
+	{sql = "SELECT current_database()", sync_after = true},
+	{sql = "SELECT current_user"},
+}) or_return
+defer pg.destroy_outcomes(items)
+for item in items {
+	if item.err != nil do return item.err
+	fmt.println(item.result.cells[0].text)
+}
+```
+
+Set `Command.prepared` to a statement name and leave `Command.sql` empty to reuse a prepared statement in a pipeline or batch on the same connection or transaction.
+
+`pg.pipeline` ends each marked group and the final command with Sync. A server error skips later commands in the same group with `Failure.Pipeline_Aborted`. Without explicit BEGIN the group runs in an implicit transaction. An earlier success can still roll back. `pg.batch` sends Sync after every command. Inside an explicit transaction, a SQL error still requires rollback or rollback to a savepoint. Both methods validate the submission before sending it.
+
+`pg.simple(target, sql)` executes a trusted script and returns one outcome per completed command, including any terminating SQL error. Never concatenate untrusted input into a script. For all three methods, check both the outer exchange error and each outcome. Release the whole slice once with `pg.destroy_outcomes`. These methods, COPY and binary queries accept a connection, transaction or pool.
+
+## Prepared statements and paged results
+
+Use `pg.prepare(c, name, sql, oids)` on a dedicated session. The parameter OID list is optional. Execute with `pg.query_prepared`, `pg.query_prepared_binary` or `pg.exec_prepared`. Use `pg.describe_prepared` to get an owned result with parameter OIDs and columns. Close the statement with `pg.close_prepared`. Pool reset removes prepared statements and listeners.
+
+To fetch one page at a time, bind a named portal in a transaction. The following code runs inside a procedure returning `pg.Error`. Each page owns its rows, including after the next fetch. The portal holds the query position on the server.
+
+```odin
+tx := pg.begin(pool) or_return
+defer pg.rollback(&tx)
+c := tx.conn
+pg.prepare(c, "series", "SELECT generate_series(1, $1::int) AS n") or_return
+pg.bind_portal(c, "page", "series", []pg.Param{i32(1000)}) or_return
+for {
+	page := pg.fetch_portal(c, "page", 100) or_return
+	defer pg.destroy(&page)
+	for i in 0..<page.rows do fmt.println(pg.row(&page, i)[0].text)
+	if !page.suspended do break
+}
+pg.close_portal(c, "page") or_return
+return pg.commit(&tx)
+```
+
+Set `binary = true` when binding to request binary rows. Use `pg.describe_portal` to inspect the actual formats without advancing. A full page can set `suspended` even when no rows remain. Fetch again to receive completion. A limit of zero reads to completion.
+
+## Session APIs
+
+- `c.auth_method` reports `.SCRAM`, `.Password`, `.MD5` or `.None` after startup. `.None` includes certificate-only and trust logins. `c.channel_bound` indicates SCRAM-SHA-256-PLUS.
+- `pg.backend_pid(c)` and `pg.server_version(c)` return the session PID and numeric server version, or zero when unavailable. `pg.transaction_status(c)` reports `.Idle`, `.Active`, `.In_Transaction`, `.In_Error` or `.Unknown`. It can be polled while an asynchronous query runs. Keep the connection leased until the worker is finished.
+- `pg.parameter(c, name)` borrows a server setting until it changes or the session ends. Set `Config.notice` and `notice_data` to receive diagnostics during startup or queries. Copy the notice to retain it. `pg.error_field` reads severity, detail, hint and context (`where_`). Check `truncated` and the one-based `position` when available.
+- Use `pg.listen` and `pg.unlisten` on a dedicated connection. `pg.notify(c, channel, payload)` binds both values. `pg.next_notification` pops a queued event. `pg.wait_notification(c, timeout)` also reads the socket and waits indefinitely if timeout is zero. Call `pg.destroy_notification` on every received event. A timeout while idle leaves the session usable. A timeout mid-frame retires it.
+- [Asynchronous operations](async/README.md) expose start, poll and finish for connections, queries, prepared statements, COPY, streams, scripts, pipelines, cancellation and notification waits. One worker owns the session per operation.
+
 ## Performance
 
-See the [Odin, libpq and pgx benchmark](benchmarks/README.md) for eight workloads, median and p95 timings, and reproduction steps. The benchmark runs in an isolated Docker container.
+See the [Odin, libpq and pgx benchmark](benchmarks/README.md) for thirteen workloads, median and p95 timings, and reproduction steps. The benchmark runs in an isolated Docker container.
 
 ## Development
 
 ```sh
 node scripts/test.mjs
 node scripts/test.mjs 15 16 17 18 19
+node scripts/differential.mjs
 ```
 
-The first command checks the example and runs offline tests. The second runs the suite against disposable Docker databases. See [contributing](CONTRIBUTING.md) and [security](SECURITY.md).
+The first command checks both examples and runs offline tests. The second also runs the examples over verified TLS, checks their output and tests the driver against disposable Docker databases. The third [compares against libpq](tests/differential/README.md). See [contributing](CONTRIBUTING.md) and [security](SECURITY.md).
 
 | Package | Responsibility |
 | --- | --- |
-| [client](client) | Connections, SCRAM, SQL, mapping, transactions and pools |
-| [protocol](protocol) | Big-endian message construction and bounded reads |
-| [transport](transport) | TCP and verified TLS |
+| [client](client) | Connections, SQL execution, mapping, transactions and pools |
+| [conninfo](conninfo/README.md) | URIs, keyword options, environment and password files |
+| [codec](codec/README.md) | Text and binary value codecs |
+| [quote](quote/README.md) | UTF-8 identifier and literal quoting |
+| [copybin](copybin/README.md) | Binary COPY framing and incremental decoding |
+| [protocol](protocol) | Message builders, bounded readers, metadata and diagnostics |
+| [protocol/scram](protocol/scram/README.md) and [saslprep](saslprep/README.md) | SCRAM proofs and password normalization |
+| [transport](transport) and [transport/openssl](transport/openssl/README.md) | TCP, Unix sockets, timeouts and verified TLS |
+| [async](async/README.md) | Worker-backed submission and polling |
+| [largeobject](largeobject/README.md) | Transaction-scoped object I/O |
 
 Protocol references include PostgreSQL's [message flow](https://www.postgresql.org/docs/current/protocol-flow.html), [message formats](https://www.postgresql.org/docs/current/protocol-message-formats.html) and [SASL authentication](https://www.postgresql.org/docs/current/sasl-authentication.html). The pool's release behavior draws on [pgxpool](https://github.com/jackc/pgx/blob/master/pgxpool/conn.go).
 

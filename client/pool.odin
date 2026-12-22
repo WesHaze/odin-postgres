@@ -121,6 +121,7 @@ acquire :: proc(pool: ^Pool) -> (^Connection, Error) {
 				}
 			}
 			pool.stats.acquired += 1
+			c.lease_id = pool.stats.acquired
 			return c, nil
 		}
 		if pool.stats.total < cfg.max_connections {
@@ -139,6 +140,7 @@ acquire :: proc(pool: ^Pool) -> (^Connection, Error) {
 				return nil, Failure.Closed
 			}
 			pool.stats.acquired += 1
+			c.lease_id = pool.stats.acquired
 			return c, nil
 		}
 		pool.stats.waiting += 1
@@ -154,7 +156,8 @@ release :: proc(pool: ^Pool, c: ^Connection) {
 	if reuse {
 		_, err := exec_connection(c, "DISCARD ALL")
 		clear_statements(c)
-		reuse = err == nil && c.status == 'I'
+		clear_notifications(c)
+		reuse = err == nil && !c.broken && c.status == 'I'
 	}
 	if !reuse do disconnect(c)
 	sync.mutex_lock(&pool.mutex)

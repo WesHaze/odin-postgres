@@ -1,6 +1,6 @@
 # Contributing
 
-Use the compiler pinned in [CI](.github/workflows/ci.yml), Node.js 22 or later, Docker and OpenSSL. Run `node scripts/test.mjs` for offline checks and `node scripts/test.mjs 15 16 17 18 19` for the database suite. The script generates disposable credentials and certificates, binds a random loopback port and removes its containers and volumes on exit.
+Use the compiler pinned in [CI](.github/workflows/ci.yml), Node.js 22 or later, Docker and OpenSSL 3. Linux tests load libssl.so.3 and libcrypto.so.3. On Windows the default paths use Git for Windows. Set PG_TEST_SSL and PG_TEST_CRYPTO to trusted library paths for other installations. Run `node scripts/test.mjs` for offline checks and `node scripts/test.mjs 15 16 17 18 19` for the database suite. The script generates disposable credentials and certificates, binds a random loopback port and removes its containers and volumes on exit. Each version runs a separate certificate-only phase after the regular integration suite. Run `node scripts/differential.mjs` to [compare against the PostgreSQL C client](tests/differential/README.md).
 
 Follow the Odin core library conventions and .editorconfig. Use tabs, single-word packages, snake_case procedures, Ada_Case types and explicit ownership. Checks use `-strict-style -vet -warnings-as-errors`.
 

@@ -9,7 +9,7 @@ import p "postgres:protocol"
 import wire "postgres:transport"
 
 // A loopback-only protocol fixture. No database or credentials are required.
-Scenario :: enum {Startup, Truncated, Incomplete, Commit, Fragmented, Bad_Error}
+Scenario :: enum {Startup, Truncated, Incomplete, Commit, Fragmented, Bad_Error, Bad_Row, Bad_Description, Bad_No_Data, Stalled_Target}
 
 Peer :: struct {
 	listener: net.TCP_Socket,
@@ -62,11 +62,24 @@ serve :: proc(data: rawptr) {
 	if !read_request(&s) do return
 	switch peer.scenario {
 	case .Startup:
+	case .Stalled_Target:
+		time.sleep(800*time.Millisecond)
+		peer.finished = true
 	case .Truncated:
 		partial := "T\x00\x00\x00\x10\x00"
 		peer.finished = wire.write_all(&s, transmute([]byte)partial)
 	case .Incomplete:
 		peer.finished = send_frame(&s, 'Z', "I")
+	case .Bad_Row, .Bad_Description, .Bad_No_Data:
+		// Even discarded SELECT results must be well-formed before reuse.
+		if peer.scenario == .Bad_Description {
+			peer.finished = send_frame(&s, 'T', "\x00\x01short\x00")
+			return
+		}
+		if peer.scenario == .Bad_No_Data {
+			if !send_frame(&s, 'n', "") do return
+		} else if !send_frame(&s, 'T', "\x00\x00") do return
+		peer.finished = send_frame(&s, 'D', "\x00\x01")
 	case .Bad_Error:
 		peer.finished = send_frame(&s, 'E', "C123\x00Mbad\x00\x00")
 	case .Commit:
@@ -115,8 +128,16 @@ exercise :: proc(t: ^testing.T, scenario: Scenario) {
 		testing.expect(t, tx.conn == nil && pg.stats(pool).discarded == 1 && pg.stats(pool).total == 0)
 		return
 	}
+	if scenario == .Stalled_Target {
+		cfg.target = .Read_Write
+		cfg.connect_timeout = 200*time.Millisecond
+	}
 	c, open_err := pg.connect(cfg)
 	defer pg.disconnect(c)
+	if scenario == .Stalled_Target {
+		testing.expect(t, open_err == pg.Error(pg.Failure.Timeout) && c == nil)
+		return
+	}
 	if scenario == .Startup {
 		testing.expect(t, open_err == pg.Error(pg.Failure.Protocol))
 		return
@@ -128,7 +149,7 @@ exercise :: proc(t: ^testing.T, scenario: Scenario) {
 		return
 	}
 	expected := pg.Failure.IO if scenario == .Truncated else pg.Failure.Protocol
-	testing.expect(t, run_err == pg.Error(expected) && c.broken)
+	testing.expect(t, run_err == pg.Error(expected) && c.broken && pg.transaction_status(c) == .Unknown)
 	_, retry := pg.exec(c, "SELECT 1")
 	testing.expect(t, retry == pg.Error(pg.Failure.State))
 }
@@ -143,6 +164,9 @@ incomplete_exchange :: proc(t: ^testing.T) {
 	exercise(t, .Truncated)
 	exercise(t, .Incomplete)
 	exercise(t, .Bad_Error)
+	exercise(t, .Bad_Row)
+	exercise(t, .Bad_Description)
+	exercise(t, .Bad_No_Data)
 }
 
 @(test)
@@ -153,4 +177,9 @@ commit_disconnect :: proc(t: ^testing.T) {
 @(test)
 fragmented_frames :: proc(t: ^testing.T) {
 	exercise(t, .Fragmented)
+}
+
+@(test)
+target_deadline :: proc(t: ^testing.T) {
+	exercise(t, .Stalled_Target)
 }

@@ -7,27 +7,10 @@ import "core:os"
 import "core:strconv"
 import "core:time"
 import pg "postgres:client"
-
-foreign import pq "system:pq"
-
-foreign pq {
-	PQlibVersion :: proc() -> c.int ---
-	PQconnectdb :: proc(conninfo: cstring) -> rawptr ---
-	PQstatus :: proc(conn: rawptr) -> c.int ---
-	PQfinish :: proc(conn: rawptr) ---
-	PQexecParams :: proc(conn: rawptr, sql: cstring, n: c.int, types: rawptr, values: ^cstring,
-		lengths, formats: rawptr, result_format: c.int) -> rawptr ---
-	PQresultStatus :: proc(res: rawptr) -> c.int ---
-	PQntuples :: proc(res: rawptr) -> c.int ---
-	PQnfields :: proc(res: rawptr) -> c.int ---
-	PQgetvalue :: proc(res: rawptr, row, col: c.int) -> cstring ---
-	PQgetlength :: proc(res: rawptr, row, col: c.int) -> c.int ---
-	PQgetisnull :: proc(res: rawptr, row, col: c.int) -> c.int ---
-	PQclear :: proc(res: rawptr) ---
-}
+import libpq "postgres:tests/libpq"
 
 Driver :: enum {Native, Libpq}
-Case :: enum {Connect, Ping, Lookup, Reset, Small, Large, Payload, Write}
+Case :: enum {Connect, Ping, Lookup, Reset, Small, Large, Payload, Write, Pipeline, Batch, Binary, Copy_Out, Copy_In}
 Session :: struct {
 	config: pg.Config,
 	native: ^pg.Connection,
@@ -41,8 +24,8 @@ Sample :: struct {
 }
 
 open_pq :: proc() -> rawptr {
-	c := PQconnectdb("host=127.0.0.1 dbname=postgres user=postgres sslmode=disable gssencmode=disable")
-	ensure(c != nil && PQstatus(c) == 0, "libpq connection failed")
+	c := libpq.PQconnectdb("host=127.0.0.1 dbname=postgres user=postgres sslmode=disable gssencmode=disable")
+	ensure(c != nil && libpq.PQstatus(c) == 0, "libpq connection failed")
 	return c
 }
 
@@ -65,17 +48,17 @@ query :: proc(s: ^Session, d: Driver, sql: cstring, rows, cols: int, arg: cstrin
 	hash: u64 = 14695981039346656037
 	if d == .Libpq {
 		param := arg
-		res := PQexecParams(s.pq, sql, 1 if arg != nil else 0, nil, &param, nil, nil, 0)
+		res := libpq.PQexecParams(s.pq, sql, 1 if arg != nil else 0, nil, &param, nil, nil, 0)
 		ensure(res != nil, "libpq execution failed")
-		defer PQclear(res)
-		ensure(PQresultStatus(res) == (2 if cols > 0 else 1), "libpq status")
-		ensure(int(PQntuples(res)) == rows && int(PQnfields(res)) == cols, "libpq shape")
+		defer libpq.PQclear(res)
+		ensure(libpq.PQresultStatus(res) == (2 if cols > 0 else 1), "libpq status")
+		ensure(int(libpq.PQntuples(res)) == rows && int(libpq.PQnfields(res)) == cols, "libpq shape")
 		for i in 0..<rows {
 			for j in 0..<cols {
 				r, k := c.int(i), c.int(j)
-				ensure(PQgetisnull(res, r, k) == 0, "libpq unexpected NULL")
-				data := ([^]byte)(PQgetvalue(res, r, k))
-				hash = consume(hash, string(data[:int(PQgetlength(res, r, k))]))
+				ensure(libpq.PQgetisnull(res, r, k) == 0, "libpq unexpected NULL")
+				data := ([^]byte)(libpq.PQgetvalue(res, r, k))
+				hash = consume(hash, string(data[:int(libpq.PQgetlength(res, r, k))]))
 			}
 		}
 	} else {
@@ -104,11 +87,13 @@ measure :: proc(s: ^Session, d: Driver, scenario: Case, arg: cstring) -> Sample 
 	h: u64
 	start := time.tick_now()
 	switch scenario {
+	case .Pipeline, .Batch, .Binary, .Copy_Out, .Copy_In:
+		h = feature(s, d, scenario)
 	case .Connect:
 		if d == .Native {
 			pg.disconnect(open_native(s.config))
 		} else {
-			PQfinish(open_pq())
+			libpq.PQfinish(open_pq())
 		}
 	case .Ping:
 		h = query(s, d, "SELECT 1", 1, 1)
@@ -145,18 +130,24 @@ main :: proc() {
 	s.native = open_native(s.config)
 	defer pg.disconnect(s.native)
 	s.pq = open_pq()
-	defer PQfinish(s.pq)
+	defer libpq.PQfinish(s.pq)
+
 	pool, err := pg.pool_create(s.config)
 	ensure(err == nil, "pool creation failed")
 	s.pool = pool
 	defer pg.pool_destroy(pool)
-	fmt.printfln("libpq %d", PQlibVersion())
-	labels := [8]string{"Connect + close", "SELECT 1", "Indexed lookup", "Lookup + reset",
-		"100 rows", "1000 rows", "64 KiB text", "Update + rollback"}
+	fmt.printfln("libpq %d", libpq.PQlibVersion())
+	labels := [13]string{"Connect + close", "SELECT 1", "Indexed lookup", "Lookup + reset",
+		"100 rows", "1000 rows", "64 KiB text", "Update + rollback", "Pipeline 8", "Batch 8", "Binary int4", "COPY OUT 100", "COPY IN 3"}
 	for scenario in Case {
+		if scenario == .Copy_In {
+			_ = query(&s, .Native, "CREATE TEMP TABLE benchmark_copy (n int, v text)", 0, 0)
+			_ = query(&s, .Libpq, "CREATE TEMP TABLE benchmark_copy (n int, v text)", 0, 0)
+		}
 		n := 200
 		if scenario == .Connect do n = 20
 		if scenario == .Large do n = 50
+		if scenario >= .Pipeline do n = 30
 		samples := make([]Sample, n)
 		defer delete(samples)
 		for round in -1..<6 {

@@ -3,55 +3,36 @@ package client
 import "core:crypto/cert_store"
 import "core:fmt"
 import "core:mem"
-import "core:mem/virtual"
 import "core:net"
+import "core:os"
 import "core:strings"
 import "core:time"
+import "../conninfo"
 import p "../protocol"
 import "../transport"
 
-Config :: struct {
-	host, user, database, password: string,
-	port:                           int,
-	disable_tls:                    bool,
-	server_name:                    string,
-	roots:                          ^cert_store.Store,
-	statement_cache_capacity:       int,
-	min_connections:                int,
-	max_connections:                int,
-	acquire_timeout:                time.Duration,
-	idle_timeout:                   time.Duration,
-	max_lifetime:                   time.Duration,
-	connect_timeout, query_timeout: time.Duration,
-	statement_timeout:              time.Duration,
-}
-
 Failure :: enum {
 	Invalid_Config, Connect, TLS, IO, Protocol, Authentication, Unsupported,
-	Invalid_Parameter, Timeout, Closed, State, Conversion, Row_Count, Result_Limit,
+	Invalid_Parameter, Timeout, Closed, State, Conversion, Row_Count, Result_Limit, Target, Pipeline_Aborted,
 }
 
-// PostgreSQL identifiers use up to 63 bytes in standard builds.
-// Inline storage lets diagnostics outlive both the input buffer and connection.
-Error_Name :: struct {
-	data:   [63]byte,
-	length: int,
-}
-
-error_name :: proc(name: ^Error_Name) -> string {
-	return string(name.data[:name.length])
-}
-
-Server_Error :: struct {
-	code:    [5]byte,
-	message: [512]byte,
-	length:  int,
-	schema, table, column, data_type, constraint: Error_Name,
-}
+Error_Name :: p.Field(63)
+error_name :: p.field_text
+error_field :: p.field_text
+Server_Error :: p.Diagnostic
 
 Error :: union {Failure, Server_Error}
 
 Connection :: struct {
+	protocol_version: Protocol_Version,
+	lease_id: u64,
+	owned_roots: ^cert_store.Store,
+	channel_bound: bool,
+	auth_method: Auth_Method,
+	parameters: [dynamic]Parameter,
+	notifications: [dynamic]Notification,
+	notice: Notice_Proc,
+	notice_data: rawptr,
 	socket:         transport.Socket,
 	allocator:      mem.Allocator,
 	input:          p.Buffer,
@@ -69,36 +50,9 @@ Connection :: struct {
 
 @(private)
 server_error :: proc(r: ^p.Reader) -> Error {
-	e: Server_Error
-	has_message := false
-	for !r.bad && len(r.data) > 0 {
-		tag := p.take(r, 1)[0]
-		if tag == 0 {
-			if !p.done(r^) || e.code[0] == 0 || !has_message do return Failure.Protocol
-			return e
-		}
-		value := p.read_string(r)
-		data := transmute([]byte)value
-		switch tag {
-		case 'C':
-			if len(data) != 5 do return Failure.Protocol
-			copy(e.code[:], data)
-		case 'M':
-			has_message = true
-			e.length = copy(e.message[:], data)
-		case 's':
-			e.schema.length = copy(e.schema.data[:], data)
-		case 't':
-			e.table.length = copy(e.table.data[:], data)
-		case 'c':
-			e.column.length = copy(e.column.data[:], data)
-		case 'd':
-			e.data_type.length = copy(e.data_type.data[:], data)
-		case 'n':
-			e.constraint.length = copy(e.constraint.data[:], data)
-		}
-	}
-	return Failure.Protocol
+	d := p.diagnostic(r)
+	if r.bad do return Failure.Protocol
+	return d
 }
 
 @(private)
@@ -120,22 +74,17 @@ send :: proc(c: ^Connection) -> Error {
 }
 
 @(private)
-valid_config :: proc(cfg: Config) -> bool {
-	if cfg.host == "" || cfg.user == "" || cfg.port < 0 || cfg.port > 65535 do return false
-	if cfg.statement_cache_capacity < 0 || cfg.statement_cache_capacity > 1024 do return false
-	if cfg.connect_timeout < 0 || cfg.query_timeout < 0 do return false
-	if cfg.statement_timeout < 0 || cfg.statement_timeout > 2147483647*time.Millisecond do return false
-	for s in ([]string{cfg.host, cfg.user, cfg.password, cfg.database, cfg.server_name}) {
-		if strings.index_byte(s, 0) >= 0 do return false
-	}
-	return true
-}
-
-connect :: proc(cfg: Config, allocator := context.allocator) -> (^Connection, Error) {
+connect_one :: proc(cfg: Config, allocator: mem.Allocator) -> (^Connection, Error) {
 	context.allocator = allocator
-	if !valid_config(cfg) do return nil, Failure.Invalid_Config
+	if cfg.openssl == nil && (cfg.sslcert != "" || cfg.channel_binding == .Require) do return nil, Failure.Unsupported
+	if cfg.openssl != nil && cfg.roots != nil do return nil, Failure.Invalid_Config
+	if transport.local(cfg.host) {
+		when ODIN_OS == .Windows do return nil, Failure.Unsupported
+		if !cfg.disable_tls do return nil, Failure.Invalid_Config
+	}
 	c := new(Connection)
 	c.allocator = allocator
+	c.notice, c.notice_data = cfg.notice, cfg.notice_data
 	c.cache_capacity = cfg.statement_cache_capacity
 	c.input = make(p.Buffer, 0, 8192)
 	c.output = make(p.Buffer, 0, 1024)
@@ -149,7 +98,12 @@ connect :: proc(cfg: Config, allocator := context.allocator) -> (^Connection, Er
 		return nil, Failure.Timeout if expired else Failure.Connect
 	}
 	c.query_timeout = cfg.query_timeout
-	c.cancel_info.peer, _ = net.peer_endpoint(c.socket.tcp)
+	if transport.local(cfg.host) {
+		c.cancel_info.path = strings.clone(cfg.host)
+		c.cancel_info.port = port
+	} else {
+		c.cancel_info.peer, _ = net.peer_endpoint(c.socket.tcp)
+	}
 	c.cancel_info.roots = cfg.roots
 	if !cfg.disable_tls {
 		c.cancel_info.name = strings.clone(cfg.server_name if cfg.server_name != "" else cfg.host)
@@ -176,7 +130,22 @@ connect :: proc(cfg: Config, allocator := context.allocator) -> (^Connection, Er
 
 @(private)
 handshake :: proc(c: ^Connection, cfg: Config) -> Error {
-	if !cfg.disable_tls && !transport.upgrade(&c.socket, c.cancel_info.name, cfg.roots) do return Failure.TLS
+	if !cfg.disable_tls {
+		info := &c.cancel_info
+		info.direct_tls = cfg.direct_tls
+		if cfg.openssl != nil {
+			info.external = {cfg.openssl, strings.clone(cfg.sslrootcert), strings.clone(cfg.sslcert), strings.clone(cfg.sslkey)}
+		} else if cfg.sslrootcert != "" {
+			pem, err := os.read_entire_file(cfg.sslrootcert, c.allocator)
+			if err != nil do return Failure.TLS
+			defer delete(pem)
+			c.owned_roots = new(cert_store.Store)
+			cert_store.init(c.owned_roots)
+			if cert_store.append_pem(c.owned_roots, pem) != nil do return Failure.TLS
+			info.roots = c.owned_roots
+		}
+		if !transport.upgrade(&c.socket, info.name, info.roots, info.external, info.direct_tls) do return Failure.TLS
+	}
 	return startup(c, cfg)
 }
 
@@ -190,7 +159,22 @@ disconnect :: proc(c: ^Connection) {
 	}
 	transport.close(&c.socket)
 	delete(c.cancel_info.name)
+	delete(c.cancel_info.path)
+	delete(c.cancel_info.external.ca)
+	delete(c.cancel_info.external.cert)
+	delete(c.cancel_info.external.key)
+	if c.owned_roots != nil {
+		cert_store.destroy(c.owned_roots)
+		free(c.owned_roots)
+	}
 	clear_statements(c)
+	clear_notifications(c)
+	delete(c.notifications)
+	for item in c.parameters {
+		delete(item.name)
+		delete(item.value)
+	}
+	delete(c.parameters)
 	delete(c.input)
 	delete(c.output)
 	free(c)
@@ -198,12 +182,15 @@ disconnect :: proc(c: ^Connection) {
 
 @(private)
 startup :: proc(c: ^Connection, cfg: Config) -> Error {
-	scratch: virtual.Arena
-	defer virtual.arena_destroy(&scratch)
-	context.allocator = virtual.arena_allocator(&scratch)
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, c.allocator, c.allocator, block_size = 8192, out_band_size = 4096)
+	defer mem.dynamic_arena_destroy(&scratch)
+	context.allocator = mem.dynamic_arena_allocator(&scratch)
 	b := &c.output
 	pos := p.begin(b)
-	p.put32(b, 196608)
+	minimum, requested, _ := p.version_range(cfg.min_protocol_version, cfg.max_protocol_version)
+	c.protocol_version = requested
+	p.put32(b, int(requested))
 	p.put_string(b, "user")
 	p.put_string(b, cfg.user)
 	p.put_string(b, "database")
@@ -211,7 +198,11 @@ startup :: proc(c: ^Connection, cfg: Config) -> Error {
 	p.put_string(b, "client_encoding")
 	p.put_string(b, "UTF8")
 	p.put_string(b, "application_name")
-	p.put_string(b, "odin-postgres")
+	p.put_string(b, cfg.application_name if cfg.application_name != "" else "odin-postgres")
+	if cfg.options != "" {
+		p.put_string(b, "options")
+		p.put_string(b, cfg.options)
+	}
 	if cfg.statement_timeout > 0 {
 		ms := (cfg.statement_timeout + time.Millisecond - 1) / time.Millisecond
 		p.put_string(b, "statement_timeout")
@@ -223,28 +214,44 @@ startup :: proc(c: ^Connection, cfg: Config) -> Error {
 
 	auth: Scram
 	authorized := false
+	can_negotiate := true
 	for {
 		kind, r := receive(c) or_return
+		if kind == 'v' {
+			if !can_negotiate do return Failure.Protocol
+			version, ok := p.negotiated_version(&r, requested)
+			if !ok do return Failure.Protocol
+			if version < minimum do return Failure.Unsupported
+			c.protocol_version = version
+			can_negotiate = false
+			continue
+		}
+		can_negotiate = false
 		switch kind {
 		case 'R':
 			code := p.read32(&r)
 			if authorized || r.bad do return Failure.Protocol
 			if code == 0 {
-				if !p.done(r) || auth.stage != 0 && auth.stage != 3 do return Failure.Authentication
+				if !p.done(r) || auth.client.stage != .Initial && auth.client.stage != .Verified do return Failure.Authentication
+				if !conninfo.permits(cfg.require_auth, c.auth_method) do return Failure.Authentication
+				if cfg.channel_binding == .Require && !c.channel_bound do return Failure.Authentication
 				authorized = true
 			} else {
-				authenticate(c, &auth, code, &r, cfg.password) or_return
+				authenticate(c, &auth, code, &r, cfg) or_return
 			}
 		case 'K':
-			if !authorized || c.cancel_info.available || len(r.data) != 8 do return Failure.Protocol
-			copy(c.cancel_info.key[:], r.data)
-			c.cancel_info.available = true
+			if !authorized || c.cancel_info.key.length != 0 do return Failure.Protocol
+			key, ok := p.backend_key(r.data, c.protocol_version)
+			if !ok do return Failure.Protocol
+			c.cancel_info.key = key
 		case 'S', 'N':
+			event(c, kind, &r) or_return
 		case 'E':
 			return server_error(&r)
 		case 'Z':
 			if !authorized || string(r.data) != "I" do return Failure.Protocol
 			c.status = 'I'
+			c.activity.last_status = .Idle
 			return nil
 		case:
 			return Failure.Protocol

@@ -170,11 +170,15 @@ bytea_boundaries :: proc(t: ^testing.T) {
 	payload := make([]byte, 131073)
 	defer delete(payload)
 	for &v, i in payload do v = byte(i)
-	for n in ([]int{0, 1, 8192, 16384, len(payload)}) {
-		res, err := pg.query(c, "SELECT $1::bytea AS data", payload[:n])
-		defer pg.destroy(&res)
-		out: struct {data: []byte}
-		testing.expect(t, err == nil && pg.scan_one(&res, &out) == nil && string(out.data) == string(payload[:n]))
+	for sql in ([]string{"SET bytea_output = 'hex'", "SET bytea_output = 'escape'"}) {
+		_, setting := pg.exec(c, sql)
+		if !testing.expect(t, setting == nil) do return
+		for n in ([]int{0, 1, 8192, 16384, len(payload)}) {
+			res, err := pg.query(c, "SELECT $1::bytea AS data", payload[:n])
+			defer pg.destroy(&res)
+			out: struct {data: []byte}
+			testing.expect(t, err == nil && pg.scan_one(&res, &out) == nil && string(out.data) == string(payload[:n]))
+		}
 	}
 }
 

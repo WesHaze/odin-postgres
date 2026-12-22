@@ -1,4 +1,4 @@
-// Benchmark-only pgx adapter. Use pgconn's text protocol to match PQexecParams.
+// Benchmark-only pgx adapter. The basic query cases match PQexecParams text results.
 package main
 
 import (
@@ -51,6 +51,8 @@ func measure(c *pgconn.PgConn, scenario string, arg []byte) (int64, uint64) {
 	var hash uint64
 	start := time.Now()
 	switch scenario {
+	case "Pipeline 8", "Batch 8", "Binary int4", "COPY OUT 100", "COPY IN 3":
+		hash = feature(c, scenario)
 	case "Connect + close":
 		if err := connect().Close(ctx); err != nil {
 			panic(err)
@@ -81,10 +83,16 @@ func main() {
 	defer c.Close(ctx)
 	out := bufio.NewWriter(os.Stdout)
 	defer out.Flush()
-	for _, label := range []string{"Connect + close", "SELECT 1", "Indexed lookup", "Lookup + reset", "100 rows", "1000 rows", "64 KiB text", "Update + rollback"} {
+	for _, label := range []string{"Connect + close", "SELECT 1", "Indexed lookup", "Lookup + reset", "100 rows", "1000 rows", "64 KiB text", "Update + rollback", "Pipeline 8", "Batch 8", "Binary int4", "COPY OUT 100", "COPY IN 3"} {
+		if label == "COPY IN 3" {
+			query(c, "CREATE TEMP TABLE benchmark_copy (n int, v text)", 0, 0)
+		}
 		n := 200
 		if label == "Connect + close" {
 			n = 20
+		}
+		if label == "Pipeline 8" || label == "Batch 8" || label == "Binary int4" || label == "COPY OUT 100" || label == "COPY IN 3" {
+			n = 30
 		}
 		if label == "1000 rows" {
 			n = 50
