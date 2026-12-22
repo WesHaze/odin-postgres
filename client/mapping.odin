@@ -87,7 +87,7 @@ convert :: proc(result: ^Result, dst: any, cell: Cell) -> Error {
 		append(&result.decoded, data)
 		(^[]byte)(dst.data)^ = data
 	case:
-		return Failure.Conversion
+		return convert_special(result, dst, s)
 	}
 	return nil
 }

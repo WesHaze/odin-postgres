@@ -10,7 +10,7 @@ import pg "postgres:client"
 
 config :: proc(t: ^testing.T, roots: ^cert_store.Store = nil) -> pg.Config {
 	port, enabled := strconv.parse_int(os.get_env("PG_TEST_PORT", context.temp_allocator))
-	if !enabled do testing.fail_now(t, "Run this suite via node scripts/test.mjs 16 18")
+	if !enabled do testing.fail_now(t, "Run this suite via node scripts/test.mjs 15 16 17 18 19")
 	cfg := pg.Config{
 		host        = "127.0.0.1",
 		port        = port,

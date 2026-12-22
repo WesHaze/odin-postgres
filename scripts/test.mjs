@@ -30,7 +30,7 @@ try {
   run('odin', ['check', 'examples/basic', ...flags], {stdio: ['inherit','pipe','inherit']})
   test('tests', process.env)
   for (const version of process.argv.slice(2)) {
-    if (!/^\d+$/.test(version)) throw Error('Expected PostgreSQL major version')
+    if (!/^\d+(?:\.\d+)?$/.test(version)) throw Error('Expected a PostgreSQL major or major.minor version')
     const name = 'odin-pg-' + randomBytes(8).toString('hex')
     const password = randomBytes(24).toString('hex')
     const cert = join(dir, 'server.crt')
@@ -51,8 +51,9 @@ try {
           await sleep(500)
         }
       }
+      console.log(docker('exec', name, 'postgres', '-V'))
       const port = docker('port',name,'5432/tcp').split(':').pop()
-      test('tests/integration', {...process.env, PG_TEST_PORT: port, PG_TEST_PASSWORD: password, PG_TEST_CERT: cert})
+      test('tests/integration', {...process.env, PG_TEST_MAJOR: version.split('.')[0], PG_TEST_PORT: port, PG_TEST_PASSWORD: password, PG_TEST_CERT: cert})
     } finally { docker('rm','-fv',name) }
   }
 } finally { rmSync(dir, {recursive:true, force:true}) }

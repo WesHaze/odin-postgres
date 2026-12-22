@@ -3,16 +3,16 @@
 | Area | Implemented | Limits |
 | --- | --- | --- |
 | Transport | TCP, PostgreSQL SSLRequest, verified TLS with system or custom roots | Requires a server compatible with Odin core TLS. No Unix sockets or client certificates. |
-| Startup | Protocol 3.0, UTF-8, optional statement timeout | One endpoint, no failover or connection URI parser |
+| Startup | Protocol 3.0, UTF-8, optional connection and statement deadlines | One endpoint, no failover or connection URI parser |
 | Authentication | SCRAM-SHA-256 and server trust mode | No SASLprep normalization, channel binding, MD5, cleartext or GSS. Use ASCII passwords for interoperability. SCRAM accepts 4,096 to 1,000,000 iterations. |
-| Queries | Extended Parse, Bind, Describe, Execute and Sync, text formats, SQLSTATE | Single unnamed statement. No named statement cache, pipelining, COPY, async notifications or streaming. |
-| Data | Text, signed integers, floats, bool, hex bytea, nullable cells and struct scanning | UUID, temporal, numeric, JSON, arrays and custom types use text. No automatic binary codecs. |
+| Queries | Extended Parse, Bind, Describe, Execute and Sync, text formats, SQLSTATE | One statement per call. Supports named LRU caching, streaming and cancellation. No pipelining, COPY or async notifications. |
+| Data | Text, signed integers, floats, bool, hex bytea, nullable cells and struct scanning | UUID, dates, timestamps, exact decimals, JSON and one-dimensional arrays use typed text codecs. Custom types use strings. No automatic binary codecs. |
 | Transactions | Session pinning, commit, rollback and error recovery | Manage savepoints with SQL on the transaction |
 | Pool | Bounded capacity, wait timeouts, lazy expiry, health checks, session reset and stats | No maintenance thread or automatic query retries |
 
 A backend frame can carry at most 64 MiB of payload. Buffered queries enforce a 256 MiB budget for row payloads and cells, excluding allocator overhead and decoded copies. Bound large queries in SQL. Unsupported COPY responses or oversized results invalidate the connection.
 
-A zero statement timeout leaves the server setting unchanged. Acquisition timeout covers capacity waits. DNS, TCP, TLS and socket reads may block independently. There is no out-of-band cancellation. A lost connection during commit can leave the outcome unknown.
+A zero statement timeout leaves the server setting unchanged. Acquisition timeout covers capacity waits. Client connect and query deadlines are opt-in. The server may continue executing after a local timeout. Manual cancellation uses a second connection. A lost connection during commit can leave the outcome unknown.
 
 ## Upstream comparison
 
@@ -20,8 +20,8 @@ The source links in the matrix pin the reviewed revisions of [PostgreSQL](https:
 
 - **Already exercised** · [division errors](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/modules/libpq_pipeline/libpq_pipeline.c#L902), [statement cancellation SQLSTATE](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/modules/libpq_pipeline/libpq_pipeline.c#L152), transaction rollback and server identity checks.
 - **Added from the comparison** · The linked rows below cover result metadata and tags, values, bind limits, transaction states, errors after partial results, diagnostics, savepoints and isolation.
-- **Partial equivalents** · Pipeline tests use synchronous execution here. Array, decimal and date tests exercise text. Binary streams use a buffered bytea value. Warnings are drained without a callback. The parameter limit uses one Bind message without JDBC batch rewriting.
-- **Requires new functionality** · [Pipeline mode](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/modules/libpq_pipeline/libpq_pipeline.c#L1648), [URI parsing](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/test/libpq_uri_regress.c), [SASLprep](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/authentication/t/002_saslprep.pl#L71), named prepared statements, streaming and cancellation requests remain outside the current API.
+- **Partial equivalents** · Pipeline tests use synchronous execution here. Upstream array, decimal and date cases exercise text. Additional round trips check typed values. Binary streams use a buffered bytea value. Warnings are drained without a callback. The parameter limit uses one Bind message without JDBC batch rewriting.
+- **Requires new functionality** · [Pipeline mode](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/modules/libpq_pipeline/libpq_pipeline.c#L1648), [URI parsing](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/test/libpq_uri_regress.c), [SASLprep](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/authentication/t/002_saslprep.pl#L71), asynchronous pipelines and URI-based failover require more work.
 
 ## Behavioral test matrix
 
@@ -82,6 +82,31 @@ The runner compares Odin's JSON results to this table for every suite it runs. I
 | Docker | `numeric_text_precision` | [session](tests/integration/session_test.odin) | Retain decimal digits and scale without converting to floating point · [PreparedStatement](https://github.com/pgjdbc/pgjdbc/blob/60790d5fe6b1385aa0c5fa1b198ed8783a7e9c8a/pgjdbc/src/test/java/org/postgresql/test/jdbc2/PreparedStatementTest.java#L739) |
 | Docker | `parameter_count_limit` | [session](tests/integration/session_test.odin) | 65,535 binds accepted and 65,536 rejected locally · [BatchedInsertReWriteEnabled](https://github.com/pgjdbc/pgjdbc/blob/60790d5fe6b1385aa0c5fa1b198ed8783a7e9c8a/pgjdbc/src/test/java/org/postgresql/test/jdbc2/BatchedInsertReWriteEnabledTest.java#L413) |
 | Offline | `invalid_ports` | [connection](client/connection.odin) | Reject out-of-range port numbers before dialing · [Driver](https://github.com/pgjdbc/pgjdbc/blob/60790d5fe6b1385aa0c5fa1b198ed8783a7e9c8a/pgjdbc/src/test/java/org/postgresql/test/jdbc2/DriverTest.java#L317) |
+| Docker | `server_major` | [workloads](tests/integration/workloads_test.odin) | The actual server major matches the requested container |
+| Docker | `indexed_range` | [workloads](tests/integration/workloads_test.odin) | Decode 1,000 ordered account records across message boundaries |
+| Docker | `returning_and_rollback` | [workloads](tests/integration/workloads_test.odin) | UPDATE RETURNING count and value, followed by rollback |
+| Docker | `large_utf8_text` | [workloads](tests/integration/workloads_test.odin) | Preserve multi-byte text and byte counts beyond 64 KiB |
+| Docker | `json_uuid` | [workloads](tests/integration/workloads_test.odin) | Bind a JSON document and UUID and check typed metadata |
+| Docker | `pooled_session_objects` | [workloads](tests/integration/workloads_test.odin) | Clear prepared statements and temp objects on the same backend |
+| Docker | `startup_deadline` | [implementation](transport/deadline.odin) | Silent startup peer is cut off |
+| Docker | `query_deadline` | [implementation](transport/deadline.odin) | TLS deadline discards a blocked connection and replaces it |
+| Docker | `cancel_tcp` | [implementation](client/cancel.odin) | Cancel an active backend and reuse its session |
+| Docker | `cancel_tls` | [implementation](client/cancel.odin) | Cancel over verified TLS and reuse the session |
+| Docker | `pool_stress` | [implementation](client/pool.odin) | 256 threads complete 2,048 leases with at most eight sessions |
+| Docker | `stream_many` | [implementation](client/stream.odin) | Stream 100,000 ordered rows with NULL cells |
+| Docker | `stream_drain` | [implementation](client/stream.odin) | Early callback exit drains the portal and surfaces late SQL errors |
+| Docker | `late_cancel` | [implementation](client/cancel.odin) | Retire an ambiguously cancelled session |
+| Docker | `statement_lru` | [implementation](client/cache.odin) | Server plan usage, LRU eviction and DEALLOCATE ALL |
+| Docker | `plan_invalidation` | [implementation](client/cache.odin) | Surface a stale result shape and reparse on the next call |
+| Docker | `cache_session_boundary` | [implementation](client/cache.odin) | Discard prepared statements across leases |
+| Docker | `native_scalars` | [implementation](client/types.odin) | UUID, exact decimal scale and JSONB |
+| Docker | `native_temporal` | [implementation](client/types.odin) | Leap date, timestamp, fractional seconds and non-hour time zone |
+| Docker | `native_arrays` | [implementation](client/types.odin) | Integer and text arrays with escapes, NULLs and empty lists |
+| Docker | `invalid_native_values` | [implementation](client/types.odin) | Reject invalid dates, JSON, decimals, lossy time and unsupported arrays |
+
+## Deadline, cache and stream references
+
+The driver uses the [PostgreSQL message flow](https://www.postgresql.org/docs/19/protocol-flow.html) and protocol 3.0 BackendKeyData. Review references include [libpq connection timing](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-connect.c), [libpq cancellation](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-cancel.c#L242), [libpq result processing](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-exec.c#L2079), [pgconn cancellation races](https://github.com/jackc/pgx/blob/v5.13.0/pgconn/pgconn.go#L3190), [pgx invalidation](https://github.com/jackc/pgx/blob/v5.13.0/conn.go#L1455), [pgconn drain tests](https://github.com/jackc/pgx/blob/v5.13.0/pgconn/pgconn_test.go#L4756) and [pgx cache tests](https://github.com/jackc/pgx/blob/v5.13.0/conn_test.go#L1762). The native client has no runtime dependency on these projects.
 
 ## Remaining risks
 

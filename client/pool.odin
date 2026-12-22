@@ -153,6 +153,7 @@ release :: proc(pool: ^Pool, c: ^Connection) {
 	reuse := !c.broken && c.status == 'I' && !expired(c, pool.config)
 	if reuse {
 		_, err := exec_connection(c, "DISCARD ALL")
+		clear_statements(c)
 		reuse = err == nil && c.status == 'I'
 	}
 	if !reuse do disconnect(c)
@@ -165,7 +166,11 @@ release :: proc(pool: ^Pool, c: ^Connection) {
 		pool.stats.total -= 1
 		pool.stats.discarded += 1
 	}
-	sync.cond_broadcast(&pool.changed)
+	if pool.closed {
+		sync.cond_broadcast(&pool.changed)
+	} else {
+		sync.cond_signal(&pool.changed)
+	}
 }
 
 query_pool :: proc(pool: ^Pool, sql: string, args: ..Param) -> (result: Result, err: Error) {
