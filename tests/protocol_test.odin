@@ -85,3 +85,11 @@ ambiguous_columns :: proc(t: ^testing.T) {
 	cols[1].name = "missing"
 	testing.expect(t, pg.scan(&res, 0, &out) != nil && out == Record{7, 8})
 }
+
+@(test)
+invalid_ports :: proc(t: ^testing.T) {
+	for port in ([]int{-1, 65536}) {
+		_, err := pg.connect({host = "127.0.0.1", user = "postgres", port = port})
+		testing.expect(t, err == pg.Error(pg.Failure.Invalid_Config))
+	}
+}
