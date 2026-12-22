@@ -203,11 +203,10 @@ describe :: proc(res: ^Result, r: ^p.Reader) -> Error {
 	if n > len(r.data)/19 || len(res.columns) != 0 do return Failure.Protocol
 	res.columns = make([]Column, n)
 	for &col in res.columns {
-		col.name = strings.clone(p.read_string(r))
-		p.take(r, 6)
-		col.oid = u32(p.read32(r))
-		p.take(r, 6)
-		if p.read16(r) != 0 do return Failure.Protocol
+		name, oid := p.read_column(r)
+		if r.bad do return Failure.Protocol
+		col.name = strings.clone(name)
+		col.oid = oid
 	}
 	if !p.done(r^) do return Failure.Protocol
 	return nil
@@ -230,14 +229,9 @@ read_row :: proc(res: ^Result, r: ^p.Reader, borrow := false) -> Error {
 	n := p.read16(r)
 	if n != len(res.columns) || n > len(r.data)/4 do return Failure.Protocol
 	for _ in 0..<n {
-		size := p.read32(r)
-		cell := Cell{is_null = size == -1}
-		if !cell.is_null {
-			data := p.take(r, size)
-			if r.bad do return Failure.Protocol
-			cell.text = string(data)
-		}
-		append(&res.cells, cell)
+		data, is_null := p.read_field(r)
+		if r.bad do return Failure.Protocol
+		append(&res.cells, Cell{string(data), is_null})
 	}
 	if !p.done(r^) do return Failure.Protocol
 	res.rows += 1
@@ -251,11 +245,17 @@ exchange :: proc(c: ^Connection, result: ^Result, collect: bool, stream: ^Stream
 	send(c) or_return
 	mark_active(c)
 	failure: Error
+	complete := false
 	budget := 256*1024*1024
 	for {
 		kind, r := receive(c) or_return
 		switch kind {
-		case '1', '2', '3', 'n', 'I', 'N', 'A', 'S':
+		case '1', '2', '3', 'n':
+			if !p.done(r) do return Failure.Protocol
+		case 'N', 'A', 'S':
+		case 'I':
+			if complete || !p.done(r) do return Failure.Protocol
+			complete = true
 		case 'T':
 			if collect do describe(result, &r) or_return
 		case 'D':
@@ -272,14 +272,18 @@ exchange :: proc(c: ^Connection, result: ^Result, collect: bool, stream: ^Stream
 			}
 		case 'C':
 			tag := p.read_string(&r)
-			if !p.done(r) || result.tag != "" do return Failure.Protocol
+			if complete || !p.done(r) || tag == "" do return Failure.Protocol
+			complete = true
 			result.tag = strings.clone(tag)
 			if i := strings.last_index_byte(tag, ' '); i >= 0 {
 				result.rows_affected, _ = strconv.parse_i64(tag[i+1:], 10)
 			}
 		case 'E':
 			failure = server_error(&r)
+			if failure == Error(Failure.Protocol) do return Failure.Protocol
+			complete = true
 		case 'Z':
+			if !complete do return Failure.Protocol
 			if len(r.data) != 1 || !strings.contains("ITE", string(r.data)) do return Failure.Protocol
 			c.status = r.data[0]
 			c.broken = false

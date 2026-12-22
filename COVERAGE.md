@@ -103,11 +103,22 @@ The runner compares Odin's JSON results to this table for every suite it runs. I
 | Docker | `native_temporal` | [implementation](client/types.odin) | Leap date, timestamp, fractional seconds and non-hour time zone |
 | Docker | `native_arrays` | [implementation](client/types.odin) | Integer and text arrays with escapes, NULLs and empty lists |
 | Docker | `invalid_native_values` | [implementation](client/types.odin) | Reject invalid dates, JSON, decimals, lossy time and unsupported arrays |
+| Offline | `generated_headers` | [implementation](protocol/messages.odin) | Frame lengths and boundary values |
+| Offline | `generated_fields` | [implementation](protocol/messages.odin) | NULL, invalid lengths, truncated values and sticky failures |
+| Offline | `generated_columns` | [implementation](protocol/messages.odin) | Generated column metadata, invalid formats and missing terminators |
+| Offline | `startup_list_termination` | [implementation](client/scram.odin) | Require complete SASL mechanism list |
+| Offline | `incomplete_exchange` | [implementation](client/query.odin) | Reject truncated replies, missing completion or invalid error metadata |
+| Offline | `commit_disconnect` | [implementation](client/transaction.odin) | Drop connection after receiving COMMIT and check lease disposal |
+| Offline | `fragmented_frames` | [implementation](transport/socket.odin) | Reassemble responses written one byte at a time |
 
 ## Deadline, cache and stream references
 
 The driver uses the [PostgreSQL message flow](https://www.postgresql.org/docs/19/protocol-flow.html) and protocol 3.0 BackendKeyData. Review references include [libpq connection timing](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-connect.c), [libpq cancellation](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-cancel.c#L242), [libpq result processing](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-exec.c#L2079), [pgconn cancellation races](https://github.com/jackc/pgx/blob/v5.13.0/pgconn/pgconn.go#L3190), [pgx invalidation](https://github.com/jackc/pgx/blob/v5.13.0/conn.go#L1455), [pgconn drain tests](https://github.com/jackc/pgx/blob/v5.13.0/pgconn/pgconn_test.go#L4756) and [pgx cache tests](https://github.com/jackc/pgx/blob/v5.13.0/conn_test.go#L1762). The native client has no runtime dependency on these projects.
 
+## Reliability checks
+
+The [generated parser tests](tests/fuzz_test.odin) use a reproducible seed. The [loopback peer](tests/peer_test.odin) fragments or truncates responses without contacting a database. The [soak workload](tests/soak/main.odin) runs 24 workers over six verified TLS sessions, forces turnover every 15 seconds and verifies lease accounting, progress and reset behavior. See [running the checks](CONTRIBUTING.md).
+
 ## Remaining risks
 
-These checks measure behavior. Line and branch coverage are unmeasured. There is no wire-level fuzzing, long-duration load test, race detector run or independent security review. Fault injection for partial writes, malformed authentication exchanges and connection loss during COMMIT remains open. See [architecture](ARCHITECTURE.md) for the ownership rules.
+These checks measure behavior. Line and branch coverage are unmeasured. The deterministic parser campaign covers frame sizes, field lengths and column metadata. It does not cover every server message or replace coverage-guided fuzzing. The loopback peer tests interrupted COMMIT, truncated frames and authentication framing. A five-minute run exercises pool churn. Multi-hour runs, stalled writes, wider network fault testing and independent security review remain open. See [architecture](ARCHITECTURE.md) for the ownership rules.

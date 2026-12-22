@@ -70,15 +70,21 @@ Connection :: struct {
 @(private)
 server_error :: proc(r: ^p.Reader) -> Error {
 	e: Server_Error
+	has_message := false
 	for !r.bad && len(r.data) > 0 {
 		tag := p.take(r, 1)[0]
-		if tag == 0 && p.done(r^) do return e
+		if tag == 0 {
+			if !p.done(r^) || e.code[0] == 0 || !has_message do return Failure.Protocol
+			return e
+		}
 		value := p.read_string(r)
 		data := transmute([]byte)value
 		switch tag {
 		case 'C':
+			if len(data) != 5 do return Failure.Protocol
 			copy(e.code[:], data)
 		case 'M':
+			has_message = true
 			e.length = copy(e.message[:], data)
 		case 's':
 			e.schema.length = copy(e.schema.data[:], data)
@@ -98,9 +104,8 @@ server_error :: proc(r: ^p.Reader) -> Error {
 @(private)
 receive :: proc(c: ^Connection) -> (byte, p.Reader, Error) {
 	if !transport.read_all(&c.socket, c.header[:]) do return 0, {}, Failure.IO
-	r := p.Reader{data = c.header[1:]}
-	n := p.read32(&r) - 4
-	if n < 0 || n > 64*1024*1024 do return 0, {}, Failure.Protocol
+	n, valid := p.payload_size(c.header[:])
+	if !valid do return 0, {}, Failure.Protocol
 	resize(&c.input, n)
 	if !transport.read_all(&c.socket, c.input[:]) do return 0, {}, Failure.IO
 	return c.header[0], {data = c.input[:]}, nil
@@ -231,7 +236,7 @@ startup :: proc(c: ^Connection, cfg: Config) -> Error {
 				authenticate(c, &auth, code, &r, cfg.password) or_return
 			}
 		case 'K':
-			if len(r.data) != 8 do return Failure.Protocol
+			if !authorized || c.cancel_info.available || len(r.data) != 8 do return Failure.Protocol
 			copy(c.cancel_info.key[:], r.data)
 			c.cancel_info.available = true
 		case 'S', 'N':

@@ -8,7 +8,9 @@ import {setTimeout as sleep} from 'node:timers/promises'
 const run = (cmd, args, opts = {}) => execFileSync(cmd, args, {encoding: 'utf8', ...opts}).trim()
 const docker = (...args) => run('docker', args)
 const flags = ['-strict-style', '-vet', '-warnings-as-errors', '-collection:postgres=.']
-const dir = mkdtempSync(join(tmpdir(), 'odin-postgres-'))
+const sanitizer = process.env.PG_SANITIZER
+if (sanitizer && !['address', 'thread'].includes(sanitizer)) throw Error('Expected address or thread')
+const instrumentation = sanitizer ? ['-debug', '-sanitize:'+sanitizer, '-define:ODIN_TEST_INLINE=true'] : ['-define:ODIN_TEST_THREADS=4']
 const matrix = readFileSync('COVERAGE.md', 'utf8').split(/\r?\n/)
 function test(suite, env) {
   const name = suite === 'tests' ? 'Offline' : 'Docker'
@@ -16,7 +18,7 @@ function test(suite, env) {
     .map(row => row.split('`')[1]).sort()
   const report = join(dir, 'report.json')
   const bin = join(dir, 'tests.bin' + (process.platform === 'win32' ? '.exe' : ''))
-  run('odin', ['test', suite, ...flags, '-define:ODIN_TEST_THREADS=4',
+  run('odin', ['test', suite, ...flags, ...instrumentation,
     '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true', '-define:ODIN_TEST_JSON_REPORT='+report,
     '-out:'+bin], {stdio: ['inherit','pipe','inherit'], env, timeout: 120000})
   const results = JSON.parse(readFileSync(report, 'utf8'))
@@ -26,7 +28,14 @@ function test(suite, env) {
     throw Error('Check COVERAGE.md against ' + suite + '. Expected ' + expected.join(', '))
   }
 }
+const soak = Number(process.env.PG_SOAK_SECONDS ?? 0)
+if (!Number.isInteger(soak) || soak < 0 || soak > 86400 || (soak && process.argv.length !== 3)) {
+  throw Error('PG_SOAK_SECONDS requires a duration of 1–86400 seconds and one PostgreSQL version')
+}
+const dir = mkdtempSync(join(tmpdir(), 'odin-postgres-'))
+const soakBin = join(dir, process.platform === 'win32' ? 'soak.exe' : 'soak')
 try {
+  run('odin', [soak ? 'build' : 'check', 'tests/soak', ...flags, ...(soak && sanitizer ? ['-sanitize:'+sanitizer, '-debug'] : []), ...(soak ? ['-out:'+soakBin] : [])])
   run('odin', ['check', 'examples/basic', ...flags], {stdio: ['inherit','pipe','inherit']})
   test('tests', process.env)
   for (const version of process.argv.slice(2)) {
@@ -53,7 +62,9 @@ try {
       }
       console.log(docker('exec', name, 'postgres', '-V'))
       const port = docker('port',name,'5432/tcp').split(':').pop()
-      test('tests/integration', {...process.env, PG_TEST_MAJOR: version.split('.')[0], PG_TEST_PORT: port, PG_TEST_PASSWORD: password, PG_TEST_CERT: cert})
+      const env = {...process.env, PG_TEST_MAJOR: version.split('.')[0], PG_TEST_PORT: port, PG_TEST_PASSWORD: password, PG_TEST_CERT: cert}
+      test('tests/integration', env)
+      if (soak) execFileSync(soakBin, [], {env, stdio:'inherit', timeout:(soak+90)*1000})
     } finally { docker('rm','-fv',name) }
   }
 } finally { rmSync(dir, {recursive:true, force:true}) }

@@ -19,10 +19,13 @@ startup_deadline :: proc(t: ^testing.T) {
 	cfg := config(t)
 	cfg.port = ep.port
 	cfg.connect_timeout = 150*time.Millisecond
-	start := time.tick_now()
-	c, e := pg.connect(cfg)
-	defer pg.disconnect(c)
-	testing.expect(t, e == pg.Error(pg.Failure.Timeout) && time.tick_since(start) < 3*time.Second)
+	for _ in 0..<4 {
+		start := time.tick_now()
+		c, e := pg.connect(cfg)
+		pg.disconnect(c)
+		elapsed := time.tick_since(start)
+		testing.expectf(t, e == pg.Error(pg.Failure.Timeout) && elapsed < 3*time.Second, "startup %v after %v", e, elapsed)
+	}
 }
 
 @(test)

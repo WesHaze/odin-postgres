@@ -70,3 +70,32 @@ read_string :: proc(r: ^Reader) -> string {
 done :: proc(r: Reader) -> bool {
 	return !r.bad && len(r.data) == 0
 }
+
+// Message lengths include the four length bytes. Reject invalid lengths
+// before allocating a buffer or subtracting from a signed wire integer.
+MAX_PAYLOAD :: 64*1024*1024
+
+payload_size :: proc(header: []byte) -> (int, bool) {
+	if len(header) != 5 do return 0, false
+	r := Reader{data = header[1:]}
+	n := read32(&r)
+	if n < 4 || n > MAX_PAYLOAD+4 do return 0, false
+	return n-4, true
+}
+
+read_field :: proc(r: ^Reader) -> (data: []byte, is_null: bool) {
+	size := read32(r)
+	if r.bad do return
+	if size == -1 do return nil, true
+	return take(r, size), false
+}
+
+read_column :: proc(r: ^Reader) -> (name: string, oid: u32) {
+	name = read_string(r)
+	take(r, 6)
+	oid = u32(read32(r))
+	take(r, 6)
+	// The driver always requests text results.
+	if read16(r) != 0 do r.bad = true
+	return
+}

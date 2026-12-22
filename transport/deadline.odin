@@ -123,7 +123,10 @@ arm :: proc(s: ^Socket, limit: time.Duration) -> bool {
 	defer sync.mutex_unlock(&d.mutex)
 	if d.expired do return false
 	when ODIN_OS == .Windows {
-		ms := clamp(limit, time.Millisecond, 2147483647*time.Millisecond)
+		// Winsock rounds down to milliseconds. Round up so an OS timeout
+		// does not preempt the monotonic deadline by a fractional millisecond.
+		ms := min(limit, 2147483647*time.Millisecond)
+		ms = (ms + time.Millisecond - 1) / time.Millisecond * time.Millisecond
 		if net.set_option(s.tcp, .Receive_Timeout, ms) != nil || net.set_option(s.tcp, .Send_Timeout, ms) != nil do return false
 	}
 	d.start, d.limit = time.tick_now(), limit
@@ -138,10 +141,10 @@ arm :: proc(s: ^Socket, limit: time.Duration) -> bool {
 
 disarm :: proc(s: ^Socket) -> bool {
 	d := &s.deadline
-	if d.worker == nil do return false
+	if d.worker == nil do return s.io_timeout
 	sync.mutex_lock(&d.mutex)
 	defer sync.mutex_unlock(&d.mutex)
-	late := d.expired || d.limit > 0 && time.tick_since(d.start) >= d.limit
+	late := s.io_timeout || d.expired || d.limit > 0 && time.tick_since(d.start) >= d.limit
 	when ODIN_OS == .Windows {
 		net.set_option(s.tcp, .Receive_Timeout, time.Duration(0))
 		net.set_option(s.tcp, .Send_Timeout, time.Duration(0))

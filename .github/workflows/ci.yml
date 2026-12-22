@@ -42,3 +42,12 @@ jobs:
       - name: Run Docker integration tests
         if: runner.os == 'Linux'
         run: node scripts/test.mjs 15 16 17 18 19
+      - name: Run three million generated parser cases under AddressSanitizer
+        if: runner.os == 'Linux'
+        run: odin test tests -collection:postgres=. -debug -sanitize:address -define:ODIN_TEST_INLINE=true -define:PG_FUZZ_CASES=1000000 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
+      - name: Check concurrency under ThreadSanitizer
+        if: runner.os == 'Linux'
+        env:
+          PG_SANITIZER: thread
+          TSAN_OPTIONS: halt_on_error=1
+        run: node scripts/test.mjs 19

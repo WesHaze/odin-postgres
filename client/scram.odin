@@ -25,13 +25,17 @@ authenticate :: proc(c: ^Connection, a: ^Scram, code: int, r: ^p.Reader, passwor
 	switch code {
 	case 10:
 		if a.stage != 0 || password == "" do return Failure.Authentication
-		found := false
+		found, terminated := false, false
 		for len(r.data) > 0 && !r.bad {
 			method := p.read_string(r)
-			if method == "" do break
+			if method == "" {
+				terminated = true
+				break
+			}
 			if method == "SCRAM-SHA-256" do found = true
 		}
-		if !found || !p.done(r^) do return Failure.Unsupported
+		if !terminated || !p.done(r^) do return Failure.Protocol
+		if !found do return Failure.Unsupported
 		random: [18]byte
 		crypto.rand_bytes(random[:])
 		a.nonce = base64.encode(random[:])

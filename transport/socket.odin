@@ -10,6 +10,7 @@ Socket :: struct {
 	deadline:   Deadline,
 	buffer:     [16384]byte,
 	start, end: int,
+	io_timeout: bool,
 }
 
 upgrade :: proc(s: ^Socket, name: string, roots: ^cert_store.Store) -> bool {
@@ -41,10 +42,12 @@ write_all :: proc(s: ^Socket, data: []byte) -> bool {
 	for rest := data; len(rest) > 0; {
 		if s.secure != nil {
 			n, err := tls.send(s.secure, rest)
+			if err == net.TCP_Send_Error.Timeout do s.io_timeout = true
 			if err != nil || n <= 0 do return false
 			rest = rest[n:]
 		} else {
 			n, err := net.send_tcp(s.tcp, rest)
+			if err == .Timeout do s.io_timeout = true
 			if err != nil || n <= 0 do return false
 			rest = rest[n:]
 		}
@@ -79,10 +82,12 @@ read_all :: proc(s: ^Socket, data: []byte) -> bool {
 receive_some :: proc(s: ^Socket, data: []byte) -> int {
 	if s.secure != nil {
 		n, err := tls.recv(s.secure, data)
+		if err == net.TCP_Recv_Error.Timeout do s.io_timeout = true
 		if err != nil do return 0
 		return n
 	}
 	n, err := net.recv_tcp(s.tcp, data)
+	if err == .Timeout do s.io_timeout = true
 	if err != nil do return 0
 	return n
 }
