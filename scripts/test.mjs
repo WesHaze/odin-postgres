@@ -1,6 +1,6 @@
 import {execFileSync} from 'node:child_process'
 import {randomBytes} from 'node:crypto'
-import {mkdtempSync, rmSync, existsSync} from 'node:fs'
+import {mkdtempSync, rmSync, existsSync, readFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
@@ -9,10 +9,26 @@ const run = (cmd, args, opts = {}) => execFileSync(cmd, args, {encoding: 'utf8',
 const docker = (...args) => run('docker', args)
 const flags = ['-strict-style', '-vet', '-warnings-as-errors', '-collection:postgres=.']
 const dir = mkdtempSync(join(tmpdir(), 'odin-postgres-'))
-const test = env => run('odin', ['test', 'tests', ...flags, '-define:PG_INTEGRATION='+Boolean(env.PG_TEST_PORT), '-out:' + join(dir, 'tests.bin' + (process.platform === 'win32' ? '.exe' : ''))], {stdio: ['inherit','pipe','inherit'], env, timeout: 120000})
+const matrix = readFileSync('COVERAGE.md', 'utf8').split(/\r?\n/)
+function test(suite, env) {
+  const name = suite === 'tests' ? 'Offline' : 'Docker'
+  const expected = matrix.filter(row => row.startsWith('| ' + name + ' |'))
+    .map(row => row.split('`')[1]).sort()
+  const report = join(dir, 'report.json')
+  const bin = join(dir, 'tests.bin' + (process.platform === 'win32' ? '.exe' : ''))
+  run('odin', ['test', suite, ...flags, '-define:ODIN_TEST_THREADS=4',
+    '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true', '-define:ODIN_TEST_JSON_REPORT='+report,
+    '-out:'+bin], {stdio: ['inherit','pipe','inherit'], env, timeout: 120000})
+  const results = JSON.parse(readFileSync(report, 'utf8'))
+  const names = Object.values(results.packages).flat().map(t => t.name).sort()
+  console.log(name, names.join(', '))
+  if (!names.length || results.total !== results.success || names.join() !== expected.join()) {
+    throw Error('Check COVERAGE.md against ' + suite + '. Expected ' + expected.join(', '))
+  }
+}
 try {
   run('odin', ['check', 'examples/basic', ...flags], {stdio: ['inherit','pipe','inherit']})
-  if (!process.argv[2]) test({...process.env, PG_TEST_PORT: ''})
+  test('tests', process.env)
   for (const version of process.argv.slice(2)) {
     if (!/^\d+$/.test(version)) throw Error('Expected PostgreSQL major version')
     const name = 'odin-pg-' + randomBytes(8).toString('hex')
@@ -36,7 +52,7 @@ try {
         }
       }
       const port = docker('port',name,'5432/tcp').split(':').pop()
-      test({...process.env, PG_TEST_PORT: port, PG_TEST_PASSWORD: password, PG_TEST_CERT: cert})
+      test('tests/integration', {...process.env, PG_TEST_PORT: port, PG_TEST_PASSWORD: password, PG_TEST_CERT: cert})
     } finally { docker('rm','-fv',name) }
   }
 } finally { rmSync(dir, {recursive:true, force:true}) }

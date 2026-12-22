@@ -60,3 +60,28 @@ invalid_config :: proc(t: ^testing.T) {
 	_, bad := pg.connect({host = "host\x00suffix", user = "postgres"})
 	testing.expect(t, bad != nil)
 }
+
+@(test)
+integer_boundaries :: proc(t: ^testing.T) {
+	b: p.Buffer
+	defer delete(b)
+	for n in ([]int{-2147483648, -32769, -1, 0, 1, 32768, 65535, 2147483647}) {
+		clear(&b)
+		p.put32(&b, n)
+		r := p.Reader{data = b[:]}
+		testing.expect(t, p.read32(&r) == n && p.done(r))
+	}
+}
+
+@(test)
+ambiguous_columns :: proc(t: ^testing.T) {
+	Record :: struct {id, count: int}
+	cols := []pg.Column{{name = "id"}, {name = "id"}}
+	res := pg.Result{columns = cols, rows = 1}
+	defer delete(res.cells)
+	append(&res.cells, pg.Cell{text = "1"}, pg.Cell{text = "2"})
+	out := Record{7, 8}
+	testing.expect(t, pg.scan(&res, 0, &out) != nil && out == Record{7, 8})
+	cols[1].name = "missing"
+	testing.expect(t, pg.scan(&res, 0, &out) != nil && out == Record{7, 8})
+}

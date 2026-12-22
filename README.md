@@ -87,7 +87,7 @@ A transaction pins a connection. Commit and rollback release it. Deferred rollba
 
 The default pool opens connections on demand, with a limit of 10 and a five-second wait for capacity. The default port is 5432 and the database defaults to the user name. The minimum prewarms connections and limits idle eviction. Expiration and health checks run on use. Broken connections are replaced on demand. A clean release runs `DISCARD ALL`, adding a round trip and clearing session state. An unfinished transaction causes the pool to close that connection. Inspect `pg.stats(pool)` for capacity, waits, timeouts and discards.
 
-Config strings and the optional certificate store must outlive the pool. Use a thread-safe, long-lived allocator for shared pools. Query results use the caller's context allocator. Stop submitting work before destroying the pool. Shutdown waits for outstanding leases.
+Config strings and the optional certificate store must outlive the pool. Use a thread-safe, long-lived allocator for shared pools. Query results use the caller's context allocator. For concurrent shutdown, call `pg.pool_close(pool)` to wake waiters, join workers, then call `pg.pool_destroy(pool)`. See [architecture and ownership](ARCHITECTURE.md).
 
 ## Development
 

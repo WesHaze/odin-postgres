@@ -53,12 +53,20 @@ pool_create :: proc(config: Config, allocator := context.allocator) -> (^Pool, E
 	return pool, nil
 }
 
-// Stop new work before calling this. Existing waiters wake and leases drain.
-pool_destroy :: proc(pool: ^Pool) {
-	if pool == nil do return
+// Stop admission and wake waiters. Existing leases remain valid until release.
+// This is safe during concurrent use. Join callers before pool_destroy.
+pool_close :: proc(pool: ^Pool) {
 	sync.mutex_lock(&pool.mutex)
+	defer sync.mutex_unlock(&pool.mutex)
 	pool.closed = true
 	sync.cond_broadcast(&pool.changed)
+}
+
+// The owner must prevent new calls before freeing pool storage.
+pool_destroy :: proc(pool: ^Pool) {
+	if pool == nil do return
+	pool_close(pool)
+	sync.mutex_lock(&pool.mutex)
 	for pool.stats.waiting != 0 || pool.stats.total != len(pool.idle) {
 		sync.cond_wait(&pool.changed, &pool.mutex)
 	}
