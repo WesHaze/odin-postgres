@@ -28,10 +28,22 @@ Failure :: enum {
 	Invalid_Parameter, Timeout, Closed, State, Conversion, Row_Count, Result_Limit,
 }
 
+// PostgreSQL identifiers use up to 63 bytes in standard builds.
+// Inline storage lets diagnostics outlive both the input buffer and connection.
+Error_Name :: struct {
+	data:   [63]byte,
+	length: int,
+}
+
+error_name :: proc(name: ^Error_Name) -> string {
+	return string(name.data[:name.length])
+}
+
 Server_Error :: struct {
 	code:    [5]byte,
 	message: [512]byte,
 	length:  int,
+	schema, table, column, data_type, constraint: Error_Name,
 }
 
 Error :: union {Failure, Server_Error}
@@ -54,8 +66,23 @@ server_error :: proc(r: ^p.Reader) -> Error {
 		tag := p.take(r, 1)[0]
 		if tag == 0 && p.done(r^) do return e
 		value := p.read_string(r)
-		if tag == 'C' do copy(e.code[:], transmute([]byte)value)
-		if tag == 'M' do e.length = copy(e.message[:], transmute([]byte)value)
+		data := transmute([]byte)value
+		switch tag {
+		case 'C':
+			copy(e.code[:], data)
+		case 'M':
+			e.length = copy(e.message[:], data)
+		case 's':
+			e.schema.length = copy(e.schema.data[:], data)
+		case 't':
+			e.table.length = copy(e.table.data[:], data)
+		case 'c':
+			e.column.length = copy(e.column.data[:], data)
+		case 'd':
+			e.data_type.length = copy(e.data_type.data[:], data)
+		case 'n':
+			e.constraint.length = copy(e.constraint.data[:], data)
+		}
 	}
 	return Failure.Protocol
 }

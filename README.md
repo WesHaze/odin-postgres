@@ -64,7 +64,7 @@ return show_user(pool, 42)
 - `pg.scan` maps a row by exact field name. Use SQL aliases to rename columns. `pg.scan_one` also requires exactly one row. Strings and decoded byte slices expire with the result.
 - `pg.exec` discards returned rows and reports the affected count from the command tag. Use one statement per call. Bind values with `$1`, `$2` and so on. Use typed numeric literals when Odin needs help selecting a union variant.
 - Parameters accept strings, booleans, signed integers (`int`, `i16`, `i32`, `i64`), `f32`, `f64`, `[]byte` and `pg.Param(nil)` for SQL NULL. Use `pg.Cell` for nullable output and inspect `is_null`. Other PostgreSQL types are available as text.
-- A server failure carries SQLSTATE in `string(e.code[:])` and the primary message in `string(e.message[:e.length])` after a successful `e, ok := err.(pg.Server_Error)` assertion. Client failures use `pg.Failure`.
+- A server failure carries SQLSTATE in `string(e.code[:])` and the primary message in `string(e.message[:e.length])` after a successful `e, ok := err.(pg.Server_Error)` assertion. Use `pg.error_name(&e.column)` for a server-supplied identifier. The same helper accepts `schema`, `table`, `data_type` and `constraint`. It borrows up to 63 bytes from the error and returns an empty string for absent fields. Client failures use `pg.Failure`.
 
 ## Transactions
 
