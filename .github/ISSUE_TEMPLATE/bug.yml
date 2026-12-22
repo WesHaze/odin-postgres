@@ -1,0 +1,24 @@
+name: Bug report
+description: Report a reproducible library or protocol problem
+body:
+  - type: markdown
+    attributes:
+      value: Report security issues privately using the Security tab. Redact tokens and user data.
+  - type: input
+    id: environment
+    attributes:
+      label: Library tag, Odin version and platform
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal reproduction
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and observed behavior
+    validations:
+      required: true

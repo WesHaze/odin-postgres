@@ -1,0 +1,13 @@
+name: Feature request
+description: Suggest a protocol feature or API improvement
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: Use case and current limitation
+    validations:
+      required: true
+  - type: textarea
+    id: api
+    attributes:
+      label: Proposed API and relevant specification section

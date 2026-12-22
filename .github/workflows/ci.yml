@@ -1,0 +1,44 @@
+name: CI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Odin on ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-amd64
+            nightly: 93e7767ee948ca8d1f88a4bc79585fe6913cd1fbab45a820df0beefd487db094
+          - os: macos-15
+            platform: macos-arm64
+            nightly: 8332107daa033bb91cdefdfca352346baf268ad7e269a2850e68145f25439f6b
+          - os: windows-2025
+            platform: windows-amd64
+            nightly: 4db323daff799d8d3ed8dc94d2f74cfbbef35ac5dfc25258d011f952e68fba05
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Install verified Odin nightly (0987334)
+        shell: pwsh
+        run: |
+          $suffix = if ($IsWindows) { 'zip' } else { 'tar.gz' }
+          $file = "odin-${{ matrix.platform }}-nightly%2B2026-12-20.$suffix"
+          $dest = Join-Path $env:RUNNER_TEMP nightly
+          New-Item -ItemType Directory $dest
+          $archive = Join-Path $env:RUNNER_TEMP "nightly.$suffix"
+          Invoke-WebRequest "https://f001.backblazeb2.com/file/odin-binaries/nightly/$file" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '${{ matrix.nightly }}') { throw 'Checksum mismatch' }
+          if ($IsWindows) { Expand-Archive $archive $dest } else { tar -xzf $archive -C $dest }
+          $bin = if ($IsWindows) { 'odin.exe' } else { 'odin' }
+          (Get-ChildItem $dest -Recurse -File -Filter $bin | Select-Object -First 1).DirectoryName >> $env:GITHUB_PATH
+      - name: Check examples and run unit tests
+        run: node scripts/test.mjs
+      - name: Run Docker integration tests
+        if: runner.os == 'Linux'
+        run: node scripts/test.mjs 16 18

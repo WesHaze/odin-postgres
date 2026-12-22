@@ -1,0 +1,9 @@
+*.exe
+*.pdb
+*.obj
+*.o
+*.dSYM/
+.DS_Store
+/basic
+/tests.bin
+/.env
