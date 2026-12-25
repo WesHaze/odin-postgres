@@ -25,7 +25,7 @@ async function toolchain(dir) {
   return docker('build', '--platform=linux/amd64', '--quiet', dir).split('\n').at(-1)
 }
 
-export async function compare({image, source, benchmark = false}, run) {
+export async function compare({image, source, benchmark = false, goSource = 'benchmarks/pgx'}, run) {
   const dir = mkdtempSync(join(tmpdir(), 'odin-compare-'))
   const name = 'odin-compare-' + randomBytes(8).toString('hex')
   const inside = (...args) => docker('exec', '-u', 'postgres', name, ...args)
@@ -43,7 +43,7 @@ export async function compare({image, source, benchmark = false}, run) {
     }
     if (benchmark) {
       execFileSync('go', ['build', '-mod=readonly', '-trimpath', '-o', join(dir, 'pgx-compare'), '.'], {
-        cwd: join(root, 'benchmarks/pgx'), env: {...process.env, CGO_ENABLED: '0', GOOS: 'linux', GOARCH: 'amd64'}
+        cwd: join(root, goSource), env: {...process.env, CGO_ENABLED: '0', GOOS: 'linux', GOARCH: 'amd64'}
       })
     }
     const password = randomBytes(24).toString('hex')

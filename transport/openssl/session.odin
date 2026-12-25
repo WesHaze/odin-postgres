@@ -61,7 +61,23 @@ binding :: proc(s: ^Session, cert: rawptr) {
 	if a.X509_digest(cert, algorithm, &s.digest, &n) == 1 && n <= len(s.digest) do s.length = int(n)
 }
 
+Progress :: enum {Done, Read, Write, Again, Closed, Failed}
+
+@(private)
+retry :: proc(s: ^Session, rc: c.int) -> Progress {
+	switch s.lib.ssl.SSL_get_error(s.handle, rc) {
+	case 2: return .Read  // SSL_ERROR_WANT_READ
+	case 3: return .Write // SSL_ERROR_WANT_WRITE
+	case 6: return .Closed
+	}
+	return .Failed
+}
+
 handshake :: proc(s: ^Session, fd: net.TCP_Socket, name: string, cfg: Config, direct := false) -> bool {
+	return prepare(s, fd, name, cfg) && negotiate(s, direct) == .Done
+}
+
+prepare :: proc(s: ^Session, fd: net.TCP_Socket, name: string, cfg: Config) -> bool {
 	lib := cfg.lib
 	if lib == nil || lib.ssl.__handle == nil || name == "" || uintptr(fd) > uintptr(max(c.int)) do return false
 	for value in ([]string{name, cfg.ca, cfg.cert, cfg.key}) {
@@ -89,18 +105,28 @@ handshake :: proc(s: ^Session, fd: net.TCP_Socket, name: string, cfg: Config, di
 	// both paths. OpenSSL returns zero on success for this particular call.
 	protocol := "\x0apostgresql"
 	if a.SSL_set_alpn_protos(h, raw_data(protocol), c.uint(len(protocol))) != 0 do return false
-	if a.SSL_set_fd(h, c.int(fd)) != 1 || a.SSL_connect(h) != 1 || a.SSL_get_verify_result(h) != 0 do return false
+	if a.SSL_set_fd(h, c.int(fd)) != 1 do return false
+	s.lib, s.handle = lib, h
+	return true
+}
+
+negotiate :: proc(s: ^Session, direct: bool) -> Progress {
+	a, h := &s.lib.ssl, s.handle
+	s.lib.crypto.ERR_clear_error()
+	rc := a.SSL_connect(h)
+	if rc != 1 do return retry(s, rc)
+	if a.SSL_get_verify_result(h) != 0 do return .Failed
+	protocol := "\x0apostgresql"
 	if direct {
 		selected: [^]byte
 		length: c.uint
 		a.SSL_get0_alpn_selected(h, &selected, &length)
-		if selected == nil || int(length) != len(protocol)-1 || string(selected[:int(length)]) != protocol[1:] do return false
+		if selected == nil || int(length) != len(protocol)-1 || string(selected[:int(length)]) != protocol[1:] do return .Failed
 	}
 	cert := a.SSL_get0_peer_certificate(h)
-	if cert == nil do return false
-	s.lib, s.handle = lib, h
+	if cert == nil do return .Failed
 	binding(s, cert)
-	return true
+	return .Done
 }
 
 close :: proc(s: ^Session) {
@@ -109,17 +135,29 @@ close :: proc(s: ^Session) {
 }
 
 read :: proc(s: ^Session, data: []byte) -> int {
+	n, _ := try_read(s, data)
+	return n
+}
+
+try_read :: proc(s: ^Session, data: []byte) -> (int, Progress) {
 	n: c.size_t
 	s.lib.crypto.ERR_clear_error()
-	if s.lib.ssl.SSL_read_ex(s.handle, raw_data(data), c.size_t(len(data)), &n) != 1 do return 0
-	return int(n)
+	rc := s.lib.ssl.SSL_read_ex(s.handle, raw_data(data), c.size_t(len(data)), &n)
+	if rc != 1 do return 0, retry(s, rc)
+	return int(n), .Done
 }
 
 write :: proc(s: ^Session, data: []byte) -> int {
+	n, _ := try_write(s, data)
+	return n
+}
+
+try_write :: proc(s: ^Session, data: []byte) -> (int, Progress) {
 	n: c.size_t
 	s.lib.crypto.ERR_clear_error()
-	if s.lib.ssl.SSL_write_ex(s.handle, raw_data(data), c.size_t(len(data)), &n) != 1 do return 0
-	return int(n)
+	rc := s.lib.ssl.SSL_write_ex(s.handle, raw_data(data), c.size_t(len(data)), &n)
+	if rc != 1 do return 0, retry(s, rc)
+	return int(n), .Done
 }
 
 pending :: proc(s: ^Session) -> bool {

@@ -6,6 +6,51 @@ import "core:time"
 import ops "postgres:async"
 import pg "postgres:client"
 
+// A later submission must wake the poller even with the first session asleep.
+@(test)
+shared_async_loop :: proc(t: ^testing.T) {
+	cfg := config(t)
+	cfg.statement_cache_capacity = 2
+	cfg.query_timeout = 6*time.Second
+	dial, submitted := ops.start(cfg)
+	if !testing.expect(t, submitted == nil) do return
+	opened, connected := ops.finish(dial)
+	if !testing.expect(t, connected == nil) do return
+	slow := opened.(^pg.Connection)
+	defer pg.disconnect(slow)
+	fast, err := pg.connect(cfg)
+	if !testing.expect(t, err == nil) do return
+	defer pg.disconnect(fast)
+	id, identified := pg.query(slow, "SELECT pg_backend_pid()")
+	defer pg.destroy(&id)
+	if !testing.expect(t, identified == nil) do return
+	query, started := ops.start(ops.Query{conn = slow, sql = "SELECT pg_sleep(4)"})
+	if !testing.expect(t, started == nil) do return
+	wait_for_sleep(t, fast, id.cells[0].text)
+	for _ in 0..<4 {
+		op, queued := ops.start(ops.Query{conn = fast, sql = "SELECT $1::int", args = []pg.Param{i32(7)}})
+		if !testing.expect(t, queued == nil) do break
+		v, failure := ops.finish(op)
+		if !testing.expect(t, failure == nil) do break
+		res := v.(pg.Result)
+		testing.expect(t, res.rows == 1 && res.cells[0].text == "7")
+		pg.destroy(&res)
+	}
+	testing.expect(t, !ops.poll(query) && len(fast.statements) == 2)
+	cancel, accepted := ops.start(ops.Cancel{conn = slow})
+	if testing.expect(t, accepted == nil) {
+		_, sent := ops.finish(cancel)
+		testing.expect(t, sent == nil)
+	}
+	reply, cancelled := ops.finish(query)
+	if r, ok := reply.(pg.Result); ok {
+		tmp := r
+		pg.destroy(&tmp)
+	}
+	expect_state(t, cancelled, "57014")
+	testing.expect(t, pg.transaction_status(slow) == .Idle)
+}
+
 @(test)
 async_operations :: proc(t: ^testing.T) {
 	roots: cert_store.Store
@@ -106,7 +151,7 @@ notification_worker :: proc(t: ^testing.T) {
 	testing.expect(t, event.channel == channel && event.payload == "ready" && event.pid == pg.backend_pid(sender))
 }
 
-// Observe transferred results and callback data only after joining the worker.
+// Observe transferred results and callback data only after finish.
 @(test)
 worker_transfers :: proc(t: ^testing.T) {
 	conn, err := pg.connect(config(t))

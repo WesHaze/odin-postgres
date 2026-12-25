@@ -1,6 +1,7 @@
 package tests
 
 import "core:net"
+import "core:strings"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -9,7 +10,7 @@ import p "postgres:protocol"
 import wire "postgres:transport"
 
 // A loopback-only protocol fixture. No database or credentials are required.
-Scenario :: enum {Startup, Truncated, Incomplete, Commit, Fragmented, Bad_Error, Bad_Row, Bad_Description, Bad_No_Data, Stalled_Target}
+Scenario :: enum {Startup, Truncated, Incomplete, Commit, Fragmented, Bad_Error, Stalled_Write, Bad_Row, Bad_Description, Bad_No_Data, Stalled_Target}
 
 Peer :: struct {
 	listener: net.TCP_Socket,
@@ -59,9 +60,15 @@ serve :: proc(data: rawptr) {
 		return
 	}
 	if !send_frame(&s, 'R', "\x00\x00\x00\x00") || !send_frame(&s, 'Z', "I") do return
+	if peer.scenario == .Stalled_Write {
+		// Stop consuming after startup. The client's write must end before this peer closes.
+		time.sleep(1500*time.Millisecond)
+		peer.finished = true
+		return
+	}
 	if !read_request(&s) do return
 	switch peer.scenario {
-	case .Startup:
+	case .Startup, .Stalled_Write:
 	case .Stalled_Target:
 		time.sleep(800*time.Millisecond)
 		peer.finished = true
@@ -128,6 +135,7 @@ exercise :: proc(t: ^testing.T, scenario: Scenario) {
 		testing.expect(t, tx.conn == nil && pg.stats(pool).discarded == 1 && pg.stats(pool).total == 0)
 		return
 	}
+	if scenario == .Stalled_Write do cfg.query_timeout = 150*time.Millisecond
 	if scenario == .Stalled_Target {
 		cfg.target = .Read_Write
 		cfg.connect_timeout = 200*time.Millisecond
@@ -143,6 +151,15 @@ exercise :: proc(t: ^testing.T, scenario: Scenario) {
 		return
 	}
 	if !testing.expect(t, open_err == nil) do return
+	if scenario == .Stalled_Write {
+		testing.expect(t, net.set_option(c.socket.tcp, .Send_Buffer_Size, 8192) == nil)
+		value := strings.repeat("x", 4*1024*1024)
+		defer delete(value)
+		start := time.tick_now()
+		_, e := pg.exec(c, "SELECT $1::text", value)
+		testing.expect(t, e == pg.Error(pg.Failure.Timeout) && c.broken && time.tick_since(start) < time.Second)
+		return
+	}
 	n, run_err := pg.exec(c, "UPDATE fixture SET x=1")
 	if scenario == .Fragmented {
 		testing.expect(t, run_err == nil && n == 3 && !c.broken)
@@ -177,6 +194,11 @@ commit_disconnect :: proc(t: ^testing.T) {
 @(test)
 fragmented_frames :: proc(t: ^testing.T) {
 	exercise(t, .Fragmented)
+}
+
+@(test)
+stalled_write :: proc(t: ^testing.T) {
+	exercise(t, .Stalled_Write)
 }
 
 @(test)

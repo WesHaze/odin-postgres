@@ -9,7 +9,7 @@ import "../transport"
 RESULT_BUDGET :: 256*1024*1024
 
 // The connection stays retired until the owner consumes the final ReadyForQuery.
-// Deadline worker storage belongs to the connection, result storage to the caller.
+// Deadline state belongs to the connection, result storage to the caller.
 @(private)
 start_exchange :: proc(c: ^Connection, prefix := -1) -> (failure: Error) {
 	defer if failure != nil do publish_broken(c)
@@ -143,16 +143,23 @@ exchange :: proc(c: ^Connection, result: ^Result, collect: bool, stream: ^Stream
 	budget := RESULT_BUDGET
 	for {
 		kind, r := receive(c) or_return
-		switch kind {
-		case 'N', 'A', 'S':
-			event(c, kind, &r) or_return
-		case 'Z':
-			if !state.complete do return Failure.Protocol
-			ready(c, r) or_return
+		response_frame(c, &state, kind, &r, &budget) or_return
+		if kind == 'Z' {
 			c.broken = false
 			return state.failure
-		case:
-			consume(c, &state, kind, &r, &budget) or_return
 		}
+	}
+}
+
+@(private)
+response_frame :: proc(c: ^Connection, state: ^Response, kind: byte, r: ^p.Reader, budget: ^int) -> Error {
+	switch kind {
+	case 'N', 'A', 'S':
+		return event(c, kind, r)
+	case 'Z':
+		if !state.complete do return Failure.Protocol
+		return ready(c, r^)
+	case:
+		return consume(c, state, kind, r, budget)
 	}
 }

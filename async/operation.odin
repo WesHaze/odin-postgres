@@ -1,53 +1,122 @@
-// Non-blocking submission and polling for the synchronous PostgreSQL client.
-// Each operation uses a worker. It never changes the socket's blocking mode.
+// Submission progresses independently of poll. Each operation has one owner.
 package async
 
+import "base:runtime"
 import "core:mem"
+import "core:sync"
 import "core:thread"
 import "core:time"
 import pg "../client"
 
 Operation :: struct {
-	worker: ^thread.Thread,
 	request: Request,
 	value: Value,
 	err: pg.Error,
 	allocator: mem.Allocator,
+	pending: ^pg.Pending,
+	next: ^Operation,
+	mutex: sync.Mutex,
+	changed: sync.Cond,
+	done: bool,
 }
 
-// Request data is borrowed until finish. In particular, keep the connection
-// exclusively leased, and the allocator thread-safe and alive through cleanup.
+// Request data is borrowed until finish. Keep the connection exclusively
+// leased, and the allocator thread-safe and alive through cleanup.
 start :: proc(request: Request, allocator := context.allocator) -> (^Operation, pg.Error) {
 	if request == nil do return nil, pg.Failure.Invalid_Parameter
-	context.allocator = allocator
-	op := new(Operation)
+	op := new(Operation, allocator)
 	op.request, op.allocator = request, allocator
-	op.worker = thread.create_and_start_with_data(op, work)
-	if op.worker == nil {
-		free(op)
+	// The scheduler can outlive the submitting thread and its allocator.
+	context.allocator = runtime.heap_allocator()
+	if !submit(op) {
+		free(op, allocator)
 		return nil, pg.Failure.IO
 	}
 	return op, nil
 }
 
 poll :: proc(op: ^Operation) -> bool {
-	return op != nil && thread.is_done(op.worker)
+	if op == nil do return false
+	sync.mutex_lock(&op.mutex)
+	defer sync.mutex_unlock(&op.mutex)
+	return op.done
 }
 
-// Join exactly once. Ownership of any connection, result, outcomes or
-// notification transfers to the caller, with the usual pg cleanup routine.
+@(private)
+publish :: proc(op: ^Operation) {
+	sync.mutex_lock(&op.mutex)
+	op.done = true
+	sync.cond_signal(&op.changed)
+	sync.mutex_unlock(&op.mutex)
+	// The owner can free op immediately after unlock.
+}
+
 finish :: proc(op: ^Operation) -> (Value, pg.Error) {
 	if op == nil do return nil, pg.Failure.State
-	thread.join(op.worker)
-	thread.destroy(op.worker)
+	sync.mutex_lock(&op.mutex)
+	for !op.done do sync.cond_wait(&op.changed, &op.mutex)
+	sync.mutex_unlock(&op.mutex)
 	defer free(op, op.allocator)
 	if op.err != nil do return nil, op.err
 	return op.value, nil
 }
 
+// Blocking adapters and application callbacks must not hold up the loop.
+// Reuse idle workers. Allow independent progress even when all other
+// workers are waiting for notifications or a cancellation.
 @(private)
-work :: proc(data: rawptr) {
-	op := (^Operation)(data)
+Worker :: struct {
+	next: ^Worker,
+	changed: sync.Cond,
+	job: ^Operation,
+}
+
+@(private)
+workers: struct {
+	mutex: sync.Mutex,
+	idle: ^Worker,
+}
+
+@(private)
+dispatch :: proc(op: ^Operation) {
+	sync.mutex_lock(&workers.mutex)
+	if w := workers.idle; w != nil {
+		workers.idle, w.job = w.next, op
+		sync.cond_signal(&w.changed)
+		sync.mutex_unlock(&workers.mutex)
+		return
+	}
+	sync.mutex_unlock(&workers.mutex)
+	if thread.create_and_start_with_data(op, worker, self_cleanup = true) == nil {
+		op.err = pg.Failure.IO
+		publish(op)
+	}
+}
+
+@(private)
+worker :: proc(data: rawptr) {
+	w := Worker{job = (^Operation)(data)}
+	for {
+		work(w.job)
+		free_all(context.temp_allocator)
+		publish(w.job)
+		sync.mutex_lock(&workers.mutex)
+		w.job, w.next = nil, workers.idle
+		workers.idle = &w
+		sync.cond_wait_with_timeout(&w.changed, &workers.mutex, time.Second)
+		if w.job == nil {
+			link := &workers.idle
+			for link^ != &w do link = &link^.next
+			link^ = w.next
+			sync.mutex_unlock(&workers.mutex)
+			return
+		}
+		sync.mutex_unlock(&workers.mutex)
+	}
+}
+
+@(private)
+work :: proc(op: ^Operation) {
 	context.allocator = op.allocator
 	switch r in op.request {
 	case pg.Config:

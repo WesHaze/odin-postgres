@@ -3,12 +3,13 @@
 | Area | Implemented | Limits |
 | --- | --- | --- |
 | Connections | Keyword strings, PostgreSQL URIs, PG environment, named services, passfiles, host lists, numeric addresses, target session attributes | [Supported options](conninfo/README.md) only. No LDAP. System-wide services require `PGSYSCONFDIR`. Empty host entries use localhost. |
-| Transport | TCP, POSIX Unix sockets, PostgreSQL SSLRequest or direct TLS with ALPN, verified TLS with system or custom roots | Local sockets require explicit TLS disablement. Servers requesting client certificates require the optional [OpenSSL 3 adapter](transport/openssl/README.md). |
+| Transport | TCP, Unix-domain sockets on POSIX, PostgreSQL SSLRequest or direct TLS with ALPN, verified TLS with system or custom roots | Local sockets require explicit TLS disablement. Servers requesting client certificates require the optional [OpenSSL 3 adapter](transport/openssl/README.md). |
 | Startup | Protocol 3.0 and 3.2, variable-length cancellation keys, UTF-8, per-host connect deadline, statement and query timeouts | Defaults to 3.0. Request 3.2 explicitly. |
 | Authentication | Authentication policy, trust, SCRAM-SHA-256 with SASLprep, SCRAM-SHA-256-PLUS and client certificates with OpenSSL, opt-in password and legacy MD5 over TLS | SCRAM accepts 4,096 to 1,000,000 iterations. No GSS, SSPI or OAuth. |
 | Queries | Extended and simple protocol, named statements, paged portals, LRU caching, streaming, cancellation, batches, pipeline Sync boundaries | Bind uses a single statement. Simple scripts take trusted SQL. Resumable portals require a transaction. |
 | Bulk transfer | Streaming COPY FROM STDIN and TO STDOUT, text, CSV and binary, transaction-bound large objects | Use the COPY methods. COPY BOTH and replication are unsupported. |
-| Events | Parameter status, notice callbacks, queued notifications and blocking waits | Queue limit of 1,024 notifications per connection. Async operations use a worker per submission. |
+| [Nonblocking sockets](async/README.md#nonblocking-sockets) | Connect, authenticate, query, cancel and poll multiple sessions on one thread | Single numeric TCP endpoint or POSIX local socket. TLS requires OpenSSL 3. |
+| Events | Parameter status, notice callbacks, queued notifications and blocking waits | Queue limit of 1,024 notifications per connection. |
 | Results | Column origin, type and format, command tags, SQLSTATE, diagnostic fields, text and binary parameters and results | [Typed codecs](codec/README.md) cover selected types. Text arrays use one dimension. Binary arrays support up to six. Diagnostic text has bounded inline storage. |
 | Transactions and pooling | Session pinning, commit, rollback, reset, wait timeouts, lazy expiry, health checks and stats | Use SQL for savepoints. No background pool maintenance or automatic query retries. |
 
@@ -22,7 +23,7 @@ These are the main known gaps. The [differential suite](tests/differential/READM
 
 | Area | Work left | How to verify it |
 | --- | --- | --- |
-| Nonblocking I/O | Let an event loop advance connection setup, writes, reads and cancellation. The current [async API](async/README.md) uses a worker per operation. | Drive several sessions on one thread. Compare readiness, partial writes, cancellation and result order with libpq. |
+| Nonblocking I/O | Expose caller-driven polling for COPY, streams and endpoint selection. | Compare readiness, partial writes, cancellation and result order with libpq. |
 | Replication | Add replication startup and bidirectional COPY BOTH. The current COPY API transfers in one direction at a time. | Stream changes from a disposable cluster, acknowledge progress, reconnect and verify the resume position. |
 | Authentication | Add GSSAPI, Windows SSPI and OAuth. Keep each provider independent of the query code. | Test successful login, rejection and method restrictions against configured servers with both clients. |
 | Connection options | Add LDAP service lookup and inventory options missing from [conninfo](conninfo/README.md). Document intentional differences such as always verifying the server when TLS is enabled. | Compare resolved options, precedence and failure behavior with libpq using isolated fixtures. |
@@ -54,7 +55,7 @@ The following source map pins PostgreSQL's C implementation and regression fixtu
 | [Pipelines and prepared statements](tests/integration/commands_test.odin) | [Building commands](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-exec.c#L1774), [multiple groups](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/modules/libpq_pipeline/libpq_pipeline.c#L568), [abort](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/modules/libpq_pipeline/libpq_pipeline.c#L729), [partial rows](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/modules/libpq_pipeline/libpq_pipeline.c#L885), [prepared execution](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/modules/libpq_pipeline/libpq_pipeline.c#L1229) | Preserve ordering, skip until Sync, discard partial buffered results and recover |
 | [COPY](tests/integration/copy_test.odin) and [binary data](tests/integration/binary_test.odin) | [COPY end](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-exec.c#L2766), [COPY input](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/backend/commands/copyfromparse.c#L326), [binary header](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/backend/commands/copyto.c#L480) | Fragment fields, recover from CopyFail and compare bytes with server send functions |
 | [Large objects](tests/integration/largeobject_test.odin) | [Descriptor lifecycle](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-lobj.c#L55), [64-bit seek](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-lobj.c#L383) | Binary reads and writes, sparse seek, truncate and reject a stale descriptor |
-| [Async operations](tests/integration/async_test.odin) | [Pipeline cancellation](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/modules/libpq_pipeline/libpq_pipeline.c#L295), [result collection](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-exec.c#L2079) | Poll work on a second thread, cancel and reuse a synchronized session |
+| [Async operations](tests/integration/async_test.odin) | [Pipeline cancellation](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/test/modules/libpq_pipeline/libpq_pipeline.c#L295), [result collection](https://github.com/postgres/postgres/blob/4aa1e5c0253bac094fc11b2c3216ca4ef4df3379/src/interfaces/libpq/fe-exec.c#L2079) | Multiplex work on a shared loop, cancel and reuse a synchronized session |
 
 ## Behavioral test matrix
 
@@ -143,6 +144,9 @@ The runner compares Odin's JSON results to this table for every suite it runs. I
 | Offline | `incomplete_exchange` | [exchange](client/exchange.odin) | Reject truncated replies, invalid diagnostics and malformed discarded rows before reuse |
 | Offline | `commit_disconnect` | [implementation](client/transaction.odin) | Drop connection after receiving COMMIT and check lease disposal |
 | Offline | `fragmented_frames` | [implementation](transport/socket.odin) | Reassemble responses written one byte at a time |
+| Offline | `nonblocking_frames` | [client](client/nonblocking.odin) | Fragmented header and payload, exclusive ownership and timeout |
+| Offline | `nonblocking_backpressure` | [transport](transport/nonblocking.odin) | Resume a short send and verify every byte |
+| Offline | `stalled_write` | [implementation](transport/deadline.odin) | A paused peer cannot indefinitely block a parameter send |
 | Offline | `connection_strings` | [parse](conninfo/parse.odin) | Quoted fields, URI escapes, IPv6, host lists and invalid options |
 | Offline | `password_matching` | [password](conninfo/password.odin) | First match, wildcards, escaping and CRLF |
 | Offline | `connection_addresses` | [parse](conninfo/parse.odin) | Host address and port alignment |
@@ -169,7 +173,9 @@ The runner compares Odin's JSON results to this table for every suite it runs. I
 | Docker | `openssl_channel_binding` | [session](transport/openssl/session.odin) | Root file, expected hostname, channel binding and cancellation |
 | Docker | `password_methods` | [scram](client/scram.odin) | Opt-in password methods on verified TLS and SCRAM normalization |
 | mTLS | `client_certificate` | [OpenSSL](transport/openssl/session.odin) | Certificate-only login, rejection without a certificate and binding requirement |
+| Docker | `nonblocking_sessions` | [readiness](client/nonblocking.odin) | Multiplex plaintext and verified TLS sessions, cancel and reuse after Sync |
 | Docker | `async_operations` | [operation](async/operation.odin) | Non-blocking TLS connect, query, cancellation, polling and pipeline reuse |
+| Docker | `shared_async_loop` | [loop](async/loop.odin) | Wake a sleeping poller, finish cached queries on a second connection and cancel the first |
 | Docker | `exchange_leases` | [lease](client/lease.odin) | Pool and transaction ownership across binary, COPY and pipeline calls |
 | Docker | `deferred_pipeline_error` | [pipeline](client/pipeline.odin) | Constraint failure during Sync and next-group recovery |
 | Offline | `diagnostic_bounds` | [metadata](protocol/metadata.odin) | Truncation flags, future fields and partial error frames |
@@ -192,7 +198,7 @@ The runner compares Odin's JSON results to this table for every suite it runs. I
 | Offline | `sql_quoting` | [quote](quote/quote.odin) | UTF-8 identifier and literal quoting including invalid inputs |
 | Offline | `binary_copy_width` | [copybin](copybin/copybin.odin) | Wide binary COPY rows fragmented byte by byte, schema width and trailing input |
 | Offline | `target_deadline` | [config](client/config.odin) | Bound a fallback target-session probe by the remaining connect timeout |
-| Docker | `notification_worker` | [operation](async/operation.odin) | Timeout followed by delivery and ownership transfer on a waiting worker |
+| Docker | `notification_worker` | [operation](async/operation.odin) | Timeout followed by delivery and ownership transfer on the shared loop |
 | Docker | `worker_transfers` | [requests](async/requests.odin) | Worker COPY callbacks, early row stop, named binary execution and script ownership |
 | Offline | `text_arrays` | [array](codec/array.odin) | Quoted, escaped and whitespace-delimited array elements and rollback on invalid input |
 | Offline | `text_scalars` | [text](codec/text.odin) | Fractional timestamp and offset precision, invalid dates and decimal syntax |
@@ -213,4 +219,4 @@ The [generated parser tests](tests/fuzz_test.odin) use a reproducible seed. The 
 
 ## Remaining risks
 
-These checks measure behavior. Line and branch coverage are unmeasured. The deterministic parser campaign covers frame sizes, field lengths and column metadata. It does not cover every server message or replace coverage-guided fuzzing. The loopback peer tests interrupted COMMIT, truncated frames and authentication framing. A five-minute run exercises pool churn. Multi-hour runs, stalled writes, wider network fault testing and independent security review remain open. See [architecture](ARCHITECTURE.md) for the ownership rules.
+These checks measure behavior. Line and branch coverage are unmeasured. The deterministic parser campaign covers frame sizes, field lengths and column metadata. It does not cover every server message or replace coverage-guided fuzzing. The loopback peer tests interrupted COMMIT, truncated frames, stalled writes and authentication framing. A five-minute run exercises pool churn. Multi-hour runs, wider network fault testing and independent security review remain open. See [architecture](ARCHITECTURE.md) for the ownership rules.

@@ -61,7 +61,7 @@ Every active exchange sets `broken` before writing. The owner clears it only aft
 | Notice | Callback | Copy the inline diagnostic before returning to retain it |
 | Notification | Connection until popped, then caller | Destroy each popped notification with its stored allocator |
 | COPY chunk or streamed row | Producer | Copy sink data before callback return. Source data must last until the next call |
-| Async operation | Caller | Keep the request and its data alive through finish. Finish transfers the result and releases the worker |
+| Async operation | Caller | Keep the request and its data alive through finish. Finish transfers the result and frees the operation |
 | Large object descriptor | Transaction | Close before commit or rollback. The pool lease ID detects transaction variable reuse |
 
 The pool mutex protects the idle list, counters and closed flag. Total includes idle connections, checked-out connections and in-flight reservations. Failed opens give back their reservation. A lease counts toward the limit until reset or disconnect completes.
@@ -70,7 +70,13 @@ The pool mutex protects the idle list, counters and closed flag. Total includes 
 
 A connection accepts a single query owner. A cancellation caller locks the activity state, checks the active exchange and connects to the original peer using the session's TLS policy. Query completion waits for that critical section and publishes a transaction status snapshot under the same mutex. If a cancel request races completion without a cancellation SQLSTATE, the connection is retired. This avoids a timing delay as a synchronization mechanism.
 
-A configured deadline uses an optional monitor thread per socket. It interrupts blocked I/O without freeing the descriptor. The owner joins the monitor before closing the socket. A separate self-cleaning dial worker owns a hostname copy so a late resolver response cannot access a released configuration.
+All connections start with nonblocking sockets. Plaintext and OpenSSL keep that mode for their lifetime. Synchronous calls and async workers drive the same read and write cursors, waiting in poll or WSAPoll with the remaining deadline. Core TLS requires blocking mode after the upgrade and uses a monitor thread for timed operations. Only timed hostname lookups require a resolver worker. It owns a hostname copy and never opens a database socket.
+
+The [async scheduler](async/loop.odin) drains a mutex-protected queue and polls all active descriptors together. A loopback datagram wakes a blocked poller on new submissions. It carries no request data. Each ready operation gets a bounded turn. Publication under the operation mutex wakes finish and ends scheduler access to caller-owned storage. Blocking adapters and callbacks use separate reusable workers. Scheduler resources use the heap so the submitting allocator can be released after all of its operations and results are destroyed.
+
+The [nonblocking client](client/nonblocking.odin) keeps dial, TLS, startup, request and response state in a caller-owned pending operation. The event loop borrows the descriptor until finish returns control to the client or closes it. A monotonic deadline bounds the whole operation across readiness changes. No monitor or resolver worker runs on this path. Cancellation has an independent descriptor and deadline and borrows the session's original peer and TLS settings.
+
+The [transport cursors](transport/nonblocking.odin) count committed bytes across short transfers. Header and payload reads have separate phases. TLS retries preserve the buffer and can reverse the requested readiness. Both client paths use the same authentication and response handlers. A nonblocking query stays retired until finish sees a validated ReadyForQuery and checks for ambiguous cancellation.
 
 The statement cache keeps a bounded ordered list. Evicting a slot sends Close and Parse in the next exchange. Failed binds or execution invalidate the slot. The next explicit query closes the old name before reuse. No stale-plan failure triggers an implicit retry.
 

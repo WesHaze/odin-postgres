@@ -35,6 +35,7 @@ SSL :: struct {
 	SSL_set1_host: proc "c" (ssl: rawptr, name: cstring) -> c.int,
 	SSL_set_hostflags: proc "c" (ssl: rawptr, flags: c.uint),
 	SSL_get0_param: proc "c" (ssl: rawptr) -> rawptr,
+	SSL_get_error: proc "c" (ssl: rawptr, result: c.int) -> c.int,
 	SSL_connect: proc "c" (ssl: rawptr) -> c.int,
 	SSL_get_verify_result: proc "c" (ssl: rawptr) -> c.long,
 	SSL_get0_peer_certificate: proc "c" (ssl: rawptr) -> rawptr,

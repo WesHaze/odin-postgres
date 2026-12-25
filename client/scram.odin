@@ -5,6 +5,7 @@ import "core:crypto/legacy/md5"
 import "core:encoding/hex"
 import "core:fmt"
 import "../conninfo"
+import "../transport"
 import p "../protocol"
 import "../protocol/scram"
 
@@ -50,10 +51,8 @@ authenticate :: proc(c: ^Connection, a: ^Scram, code: int, r: ^p.Reader, cfg: Co
 		password := cfg.password
 		if code == 5 do password = legacy_password(cfg, r.data)
 		p.cstring_message(b, 'p', password)
-		bytes := b[:]
-		defer crypto.zero_explicit(raw_data(bytes), len(bytes))
 		c.auth_method = method
-		return send(c)
+		return nil
 	case 10:
 		if a.client.stage != .Initial || cfg.password == "" do return Failure.Authentication
 		if !conninfo.permits(cfg.require_auth, .SCRAM) do return Failure.Authentication
@@ -82,14 +81,14 @@ authenticate :: proc(c: ^Connection, a: ^Scram, code: int, r: ^p.Reader, cfg: Co
 		p.put32(b, len(first))
 		append(b, ..transmute([]byte)first)
 		p.finish(b, pos)
-		return send(c)
+		return nil
 	case 11:
 		response, ok := scram.proof(&a.client, string(r.data), cfg.password)
 		if !ok do return Failure.Authentication
 		pos := p.begin(b, 'p')
 		append(b, ..transmute([]byte)response)
 		p.finish(b, pos)
-		return send(c)
+		return nil
 	case 12:
 		if !scram.verify(&a.client, string(r.data)) do return Failure.Authentication
 		c.auth_method = .SCRAM
@@ -98,4 +97,17 @@ authenticate :: proc(c: ^Connection, a: ^Scram, code: int, r: ^p.Reader, cfg: Co
 	case:
 		return Failure.Unsupported
 	}
+}
+
+@(private)
+clear_auth :: proc(c: ^Connection) {
+	if len(c.output) > 0 do crypto.zero_explicit(raw_data(c.output), len(c.output))
+	clear(&c.output)
+}
+
+@(private)
+send_auth :: proc(c: ^Connection) -> Error {
+	defer clear_auth(c)
+	if !transport.write_all(&c.socket, c.output[:]) do return Failure.IO
+	return nil
 }

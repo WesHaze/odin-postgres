@@ -15,6 +15,11 @@ foreign pq {
 	PQnotifies :: proc(conn: rawptr) -> ^Notify ---
 	PQbackendPID :: proc(conn: rawptr) -> c.int ---
 	PQexec :: proc(conn: rawptr, sql: cstring) -> rawptr ---
+	PQsocket :: proc(conn: rawptr) -> c.int ---
+	PQsetnonblocking :: proc(conn: rawptr, arg: c.int) -> c.int ---
+	PQflush :: proc(conn: rawptr) -> c.int ---
+	PQconsumeInput :: proc(conn: rawptr) -> c.int ---
+	PQisBusy :: proc(conn: rawptr) -> c.int ---
 	PQsendQuery :: proc(conn: rawptr, sql: cstring) -> c.int ---
 	PQcmdStatus :: proc(res: rawptr) -> cstring ---
 	PQfullProtocolVersion :: proc(conn: rawptr) -> c.int ---

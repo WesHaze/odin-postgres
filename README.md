@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/WesHaze/odin-postgres/actions/workflows/ci.yml/badge.svg)](https://github.com/WesHaze/odin-postgres/actions/workflows/ci.yml)
 
-A native PostgreSQL protocol 3.0 and 3.2 client for Odin with a thread-safe pool, synchronous calls and optional asynchronous workers. The default build uses Odin core packages and needs no libpq installation.
+A native PostgreSQL protocol 3.0 and 3.2 client for Odin with a thread-safe pool, synchronous calls, [nonblocking sockets](async/README.md#nonblocking-sockets) and a shared async event loop. The default build uses Odin core packages and needs no libpq installation.
 
 **Preview** · Tested against PostgreSQL 15–19. See [coverage and limitations](COVERAGE.md) and [remaining libpq work](COVERAGE.md#remaining-libpq-work).
 
@@ -36,7 +36,9 @@ open_session :: proc() -> (conn: ^pg.Connection, err: pg.Error) {
 
 The default protocol request is 3.0. Set `max_protocol_version = .V3_2` to negotiate 3.2 with a fallback to 3.0, or `min_protocol_version = .V3_2` to require it. Read `c.protocol_version` after opening the connection.
 
-Endpoints are tried in order. Each has its own connection timeout. `target_session_attrs` accepts `any`, `primary`, `standby`, `prefer-standby`, `read-write` and `read-only`. Authentication rejection stops failover. No submitted SQL is retried. On POSIX, use a socket directory such as `host=/var/run/postgresql sslmode=disable` for a local Unix socket.
+Endpoints are tried in order. Each has its own connection timeout. `target_session_attrs` accepts `any`, `primary`, `standby`, `prefer-standby`, `read-write` and `read-only`. Authentication rejection stops failover. No submitted SQL is retried.
+
+For same-machine connections, use loopback TCP (`host=127.0.0.1`). On POSIX, you can also use a Unix-domain socket by specifying the server socket directory and disabling TLS, for example `host=/var/run/postgresql sslmode=disable`.
 
 Server identity verification is on by default. Use `roots` or `sslrootcert` for a private CA. PostgreSQL 17 and later can skip SSLRequest with `sslnegotiation=direct` or `Config.direct_tls`. Both TLS adapters require the server to select the PostgreSQL ALPN identifier in direct mode. Cancellation follows the same negotiation policy.
 
@@ -154,8 +156,8 @@ Config strings and the optional certificate store must outlive the pool. Use a t
 
 ## Deadlines and cancellation
 
-- `connect_timeout` bounds waiting for DNS, TCP, TLS and authentication. A timed-out operating system dial may finish in a background worker that closes any late socket.
-- `query_timeout` bounds the network exchange, including the time spent in callbacks. The timer interrupts socket I/O and retires the connection. It cannot interrupt application callback code. Server work may continue after a network timeout.
+- `connect_timeout` bounds waiting for DNS, TCP, TLS and authentication. Only hostname lookup may continue in a resolver worker after the connection attempt times out.
+- `query_timeout` bounds the network exchange, including the time spent in callbacks. An expired deadline retires the connection. It cannot interrupt application callback code. Server work may continue after a network timeout.
 - `statement_timeout` asks the server to stop a long statement. Give it a shorter limit than the client deadline to receive the SQL error and keep a synchronized session.
 - These three settings default to zero. Client deadlines are then disabled and the server retains its configured statement timeout. `acquire_timeout` separately covers waiting for pool capacity.
 
@@ -224,14 +226,15 @@ Set `binary = true` when binding to request binary rows. Use `pg.describe_portal
 ## Session APIs
 
 - `c.auth_method` reports `.SCRAM`, `.Password`, `.MD5` or `.None` after startup. `.None` includes certificate-only and trust logins. `c.channel_bound` indicates SCRAM-SHA-256-PLUS.
-- `pg.backend_pid(c)` and `pg.server_version(c)` return the session PID and numeric server version, or zero when unavailable. `pg.transaction_status(c)` reports `.Idle`, `.Active`, `.In_Transaction`, `.In_Error` or `.Unknown`. It can be polled while an asynchronous query runs. Keep the connection leased until the worker is finished.
+- `pg.backend_pid(c)` and `pg.server_version(c)` return the session PID and numeric server version, or zero when unavailable. `pg.transaction_status(c)` reports `.Idle`, `.Active`, `.In_Transaction`, `.In_Error` or `.Unknown`. It can be polled while an asynchronous query runs. Keep the connection leased until the operation is finished.
 - `pg.parameter(c, name)` borrows a server setting until it changes or the session ends. Set `Config.notice` and `notice_data` to receive diagnostics during startup or queries. Copy the notice to retain it. `pg.error_field` reads severity, detail, hint and context (`where_`). Check `truncated` and the one-based `position` when available.
 - Use `pg.listen` and `pg.unlisten` on a dedicated connection. `pg.notify(c, channel, payload)` binds both values. `pg.next_notification` pops a queued event. `pg.wait_notification(c, timeout)` also reads the socket and waits indefinitely if timeout is zero. Call `pg.destroy_notification` on every received event. A timeout while idle leaves the session usable. A timeout mid-frame retires it.
-- [Asynchronous operations](async/README.md) expose start, poll and finish for connections, queries, prepared statements, COPY, streams, scripts, pipelines, cancellation and notification waits. One worker owns the session per operation.
+- [Nonblocking sockets](async/README.md#nonblocking-sockets) let one event loop drive connection setup, parameterized queries and cancellation. Use `pg.advance` with your own poller or `pg.wait_any`.
+- [Asynchronous operations](async/README.md#background-operations) expose start, poll and finish for connections, queries, prepared statements, COPY, streams, scripts, pipelines, cancellation and notification waits. The shared event loop drives eligible sockets. Reusable workers handle blocking adapters and callbacks.
 
 ## Performance
 
-See the [Odin, libpq and pgx benchmark](benchmarks/README.md) for thirteen workloads, median and p95 timings, and reproduction steps. The benchmark runs in an isolated Docker container.
+See the [Odin, libpq and pgx benchmark](benchmarks/README.md) for thirteen workloads, median and p95 timings, and reproduction steps. The [million-lookup comparison](benchmarks/million/README.md#interpreting-the-results) measures sustained throughput with 32 connections. The [concurrency guide](async/README.md#choosing-an-execution-model) explains when to use synchronous calls, a caller-driven event loop or background operations.
 
 ## Development
 
@@ -253,7 +256,7 @@ The first command checks both examples and runs offline tests. The second also r
 | [protocol](protocol) | Message builders, bounded readers, metadata and diagnostics |
 | [protocol/scram](protocol/scram/README.md) and [saslprep](saslprep/README.md) | SCRAM proofs and password normalization |
 | [transport](transport) and [transport/openssl](transport/openssl/README.md) | TCP, Unix sockets, timeouts and verified TLS |
-| [async](async/README.md) | Worker-backed submission and polling |
+| [async](async/README.md) | Background event loop, submission and polling |
 | [largeobject](largeobject/README.md) | Transaction-scoped object I/O |
 
 Protocol references include PostgreSQL's [message flow](https://www.postgresql.org/docs/current/protocol-flow.html), [message formats](https://www.postgresql.org/docs/current/protocol-message-formats.html) and [SASL authentication](https://www.postgresql.org/docs/current/sasl-authentication.html). The pool's release behavior draws on [pgxpool](https://github.com/jackc/pgx/blob/master/pgxpool/conn.go).

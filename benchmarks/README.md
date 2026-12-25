@@ -1,5 +1,7 @@
 # Native Odin, libpq and pgx latency
 
+For sustained throughput across 32 connections, see the [million-lookup comparison](million/README.md). It includes the shared async API, single-threaded event loops, C libpq, pgx and Go lib/pq.
+
 Run from the root of the repository on a Linux amd64 Docker engine with Node.js 22 or later and Go 1.26.1 or later.
 
 ```sh

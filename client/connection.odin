@@ -74,6 +74,19 @@ send :: proc(c: ^Connection) -> Error {
 }
 
 @(private)
+new_connection :: proc(cfg: Config, allocator: mem.Allocator) -> ^Connection {
+	context.allocator = allocator
+	c := new(Connection)
+	c.allocator = allocator
+	c.notice, c.notice_data = cfg.notice, cfg.notice_data
+	c.cache_capacity = cfg.statement_cache_capacity
+	c.input = make(p.Buffer, 0, 8192)
+	c.output = make(p.Buffer, 0, 1024)
+	c.query_timeout = cfg.query_timeout
+	return c
+}
+
+@(private)
 connect_one :: proc(cfg: Config, allocator: mem.Allocator) -> (^Connection, Error) {
 	context.allocator = allocator
 	if cfg.openssl == nil && (cfg.sslcert != "" || cfg.channel_binding == .Require) do return nil, Failure.Unsupported
@@ -82,12 +95,7 @@ connect_one :: proc(cfg: Config, allocator: mem.Allocator) -> (^Connection, Erro
 		when ODIN_OS == .Windows do return nil, Failure.Unsupported
 		if !cfg.disable_tls do return nil, Failure.Invalid_Config
 	}
-	c := new(Connection)
-	c.allocator = allocator
-	c.notice, c.notice_data = cfg.notice, cfg.notice_data
-	c.cache_capacity = cfg.statement_cache_capacity
-	c.input = make(p.Buffer, 0, 8192)
-	c.output = make(p.Buffer, 0, 1024)
+	c := new_connection(cfg, allocator)
 	port := cfg.port if cfg.port != 0 else 5432
 	start := time.tick_now()
 	ok, expired := transport.open(&c.socket, cfg.host, port, cfg.connect_timeout)
@@ -97,7 +105,6 @@ connect_one :: proc(cfg: Config, allocator: mem.Allocator) -> (^Connection, Erro
 		free(c)
 		return nil, Failure.Timeout if expired else Failure.Connect
 	}
-	c.query_timeout = cfg.query_timeout
 	if transport.local(cfg.host) {
 		c.cancel_info.path = strings.clone(cfg.host)
 		c.cancel_info.port = port
@@ -186,9 +193,30 @@ startup :: proc(c: ^Connection, cfg: Config) -> Error {
 	mem.dynamic_arena_init(&scratch, c.allocator, c.allocator, block_size = 8192, out_band_size = 4096)
 	defer mem.dynamic_arena_destroy(&scratch)
 	context.allocator = mem.dynamic_arena_allocator(&scratch)
+	state: Startup
+	build_startup(c, cfg, &state)
+	send(c) or_return
+	for c.status == 0 {
+		kind, r := receive(c) or_return
+		startup_frame(c, cfg, &state, kind, r) or_return
+		if len(c.output) > 0 do send_auth(c) or_return
+	}
+	return nil
+}
+
+@(private)
+Startup :: struct {
+	auth: Scram,
+	authorized, can_negotiate: bool,
+	minimum, requested: Protocol_Version,
+}
+
+@(private)
+build_startup :: proc(c: ^Connection, cfg: Config, state: ^Startup) {
 	b := &c.output
 	pos := p.begin(b)
 	minimum, requested, _ := p.version_range(cfg.min_protocol_version, cfg.max_protocol_version)
+	state.minimum, state.requested, state.can_negotiate = minimum, requested, true
 	c.protocol_version = requested
 	p.put32(b, int(requested))
 	p.put_string(b, "user")
@@ -210,51 +238,49 @@ startup :: proc(c: ^Connection, cfg: Config) -> Error {
 	}
 	append(b, 0)
 	p.finish(b, pos)
-	send(c) or_return
+}
 
-	auth: Scram
-	authorized := false
-	can_negotiate := true
-	for {
-		kind, r := receive(c) or_return
-		if kind == 'v' {
-			if !can_negotiate do return Failure.Protocol
-			version, ok := p.negotiated_version(&r, requested)
-			if !ok do return Failure.Protocol
-			if version < minimum do return Failure.Unsupported
-			c.protocol_version = version
-			can_negotiate = false
-			continue
-		}
-		can_negotiate = false
-		switch kind {
-		case 'R':
-			code := p.read32(&r)
-			if authorized || r.bad do return Failure.Protocol
-			if code == 0 {
-				if !p.done(r) || auth.client.stage != .Initial && auth.client.stage != .Verified do return Failure.Authentication
-				if !conninfo.permits(cfg.require_auth, c.auth_method) do return Failure.Authentication
-				if cfg.channel_binding == .Require && !c.channel_bound do return Failure.Authentication
-				authorized = true
-			} else {
-				authenticate(c, &auth, code, &r, cfg) or_return
-			}
-		case 'K':
-			if !authorized || c.cancel_info.key.length != 0 do return Failure.Protocol
-			key, ok := p.backend_key(r.data, c.protocol_version)
-			if !ok do return Failure.Protocol
-			c.cancel_info.key = key
-		case 'S', 'N':
-			event(c, kind, &r) or_return
-		case 'E':
-			return server_error(&r)
-		case 'Z':
-			if !authorized || string(r.data) != "I" do return Failure.Protocol
-			c.status = 'I'
-			c.activity.last_status = .Idle
-			return nil
-		case:
-			return Failure.Protocol
-		}
+@(private)
+startup_frame :: proc(c: ^Connection, cfg: Config, state: ^Startup, kind: byte, frame: p.Reader) -> Error {
+	r := frame
+	if kind == 'v' {
+		if !state.can_negotiate do return Failure.Protocol
+		version, ok := p.negotiated_version(&r, state.requested)
+		if !ok do return Failure.Protocol
+		if version < state.minimum do return Failure.Unsupported
+		c.protocol_version = version
+		state.can_negotiate = false
+		return nil
 	}
+	state.can_negotiate = false
+	switch kind {
+	case 'R':
+		code := p.read32(&r)
+		if state.authorized || r.bad do return Failure.Protocol
+		if code == 0 {
+			if !p.done(r) || state.auth.client.stage != .Initial && state.auth.client.stage != .Verified do return Failure.Authentication
+			if !conninfo.permits(cfg.require_auth, c.auth_method) do return Failure.Authentication
+			if cfg.channel_binding == .Require && !c.channel_bound do return Failure.Authentication
+			state.authorized = true
+		} else {
+			authenticate(c, &state.auth, code, &r, cfg) or_return
+		}
+	case 'K':
+		if !state.authorized || c.cancel_info.key.length != 0 do return Failure.Protocol
+		key, ok := p.backend_key(r.data, c.protocol_version)
+		if !ok do return Failure.Protocol
+		c.cancel_info.key = key
+	case 'S', 'N':
+		event(c, kind, &r) or_return
+	case 'E':
+		return server_error(&r)
+	case 'Z':
+		if !state.authorized || string(r.data) != "I" do return Failure.Protocol
+		c.status = 'I'
+		c.activity.last_status = .Idle
+		return nil
+	case:
+		return Failure.Protocol
+	}
+	return nil
 }
