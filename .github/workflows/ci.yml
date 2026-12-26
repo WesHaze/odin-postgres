@@ -11,24 +11,24 @@ jobs:
         include:
           - os: ubuntu-24.04
             platform: linux-amd64
-            nightly: 93e7767ee948ca8d1f88a4bc79585fe6913cd1fbab45a820df0beefd487db094
+            nightly: 9fcb6689b821d2be783751fb8ba5b2e638546ef0631e17dabe85abab605df05e
           - os: macos-15
             platform: macos-arm64
-            nightly: 8332107daa033bb91cdefdfca352346baf268ad7e269a2850e68145f25439f6b
+            nightly: ff56317dd66780d31147d17b59d18c17857ce27e22359389532c4478110fbf90
           - os: windows-2025
             platform: windows-amd64
-            nightly: 4db323daff799d8d3ed8dc94d2f74cfbbef35ac5dfc25258d011f952e68fba05
+            nightly: 74269fd670384d65f66492458e3ff472d3193b2c0ca42f14996cb8c023bf294f
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: Install verified Odin nightly (0987334)
+      - name: Install verified Odin nightly (4a2547a)
         shell: pwsh
         run: |
           $suffix = if ($IsWindows) { 'zip' } else { 'tar.gz' }
-          $file = "odin-${{ matrix.platform }}-nightly%2B2026-12-20.$suffix"
+          $file = "odin-${{ matrix.platform }}-nightly%2B2026-12-25.$suffix"
           $dest = Join-Path $env:RUNNER_TEMP nightly
           New-Item -ItemType Directory $dest
           $archive = Join-Path $env:RUNNER_TEMP "nightly.$suffix"

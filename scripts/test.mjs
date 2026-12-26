@@ -61,13 +61,15 @@ try {
     run(existsSync(gitSSL) ? gitSSL : 'openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=fixture_cert','-addext','basicConstraints=critical,CA:TRUE','-addext','extendedKeyUsage=clientAuth','-keyout',clientKey,'-out',clientCert], {stdio: ['ignore','pipe','ignore']})
     writeFileSync(hba, [
       'local all all trust',
+      'hostssl postgres fixture_cert all cert',
       'hostssl postgres fixture_clear all password',
       'hostssl postgres fixture_md5 all md5',
       'host all all all scram-sha-256', ''
     ].join('\n'))
     console.log('PostgreSQL ' + version)
+    // Request a certificate on every TLS connection. Only fixture_cert must present one.
     docker('create','--name',name,'-p','127.0.0.1::5432','-e','POSTGRES_PASSWORD='+password,'-e','POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256','--entrypoint','sh','postgres:'+version+'-alpine','-ec',
-      'chown postgres /tmp/server.key && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key -c hba_file=/tmp/pg_hba.conf')
+      'chown postgres /tmp/server.key && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_ca_file=/tmp/client.crt -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key -c hba_file=/tmp/pg_hba.conf')
     try {
       docker('cp',cert,name+':/tmp/server.crt')
       docker('cp',key,name+':/tmp/server.key')
@@ -107,17 +109,6 @@ try {
       console.log('Verified both examples over TLS')
       test('tests/integration', env)
       if (soak) execFileSync(soakBin, [], {env, stdio:'inherit', timeout:(soak+90)*1000})
-      // CertificateRequest requires the optional OpenSSL client. Activate it
-      // only after the core TLS and soak suites finish on this same database.
-      const psql = sql => docker('exec', name, 'psql', '-XAt', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-c', sql)
-      writeFileSync(hba, 'local all all trust\nhostssl postgres fixture_cert all cert\n')
-      docker('cp', hba, name+':/tmp/pg_hba.conf')
-      psql("ALTER SYSTEM SET ssl_ca_file = '/tmp/client.crt'")
-      psql('SELECT pg_reload_conf()')
-      for (let i=0; psql('SHOW ssl_ca_file') !== '/tmp/client.crt'; i++) {
-        if (i === 30) throw Error('PostgreSQL did not load the client CA')
-        await sleep(100)
-      }
       test('tests/mtls', env)
     } finally { docker('rm','-fv',name) }
   }

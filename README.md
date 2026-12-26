@@ -8,7 +8,7 @@ A native PostgreSQL protocol 3.0 and 3.2 client for Odin with a thread-safe pool
 
 ## Getting started
 
-Use Odin nightly 2026-12-20 (0987334) or a compatible build with `core:crypto/tls`. Clone this repository and register its directory as an Odin collection.
+Use Odin nightly 2026-12-25 (4a2547a) or a compatible build containing the [TLS 1.3 empty certificate fix](https://github.com/odin-lang/Odin/commit/eb802a366a2bf0014b366289d738df32d77818ea). Clone this repository and register its directory as an Odin collection.
 
 ```sh
 git clone https://github.com/WesHaze/odin-postgres.git

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Updated Odin to 4a2547a. Core TLS now handles optional TLS 1.3 certificate requests throughout the PostgreSQL integration suite.
+
 - Added nonblocking connection setup, parameterized queries and cancellation with socket readiness, shared polling and optional verified OpenSSL 3 TLS.
 
 - Added native PostgreSQL protocol 3.0 connections, verified TLS and SCRAM-SHA-256.

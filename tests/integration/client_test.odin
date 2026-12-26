@@ -34,6 +34,14 @@ authentication :: proc(t: ^testing.T) {
 	roots: cert_store.Store
 	cfg := config(t, &roots)
 	defer cert_store.destroy(&roots)
+	// The server requests a certificate, but this role authenticates with SCRAM alone.
+	secure, err := pg.connect(cfg)
+	if !testing.expectf(t, err == nil, "optional certificate request: %v", err) do return
+	defer pg.disconnect(secure)
+	res, query_err := pg.query(secure, "SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND client_dn IS NULL")
+	defer pg.destroy(&res)
+	testing.expect(t, query_err == nil && res.rows == 1 && res.cells[0].text == "TLSv1.3")
+
 	wrong := cfg
 	wrong.server_name = "wrong.example.test"
 	rejected, tls_err := pg.connect(wrong)

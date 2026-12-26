@@ -16,7 +16,7 @@ async function toolchain(dir) {
   const archive = join(dir, 'odin.tar.gz')
   if (process.env.ODIN_LINUX_TAR) copyFileSync(process.env.ODIN_LINUX_TAR, archive)
   else {
-    const url = 'https://f001.backblazeb2.com/file/odin-binaries/nightly/odin-linux-amd64-nightly%2B2026-12-20.tar.gz'
+    const url = 'https://f001.backblazeb2.com/file/odin-binaries/nightly/odin-linux-amd64-nightly%2B2026-12-25.tar.gz'
     const response = await fetch(url)
     if (!response.ok) throw Error('Odin download failed: ' + response.status)
     writeFileSync(archive, Buffer.from(await response.arrayBuffer()))

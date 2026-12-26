@@ -1,6 +1,6 @@
 # Optional OpenSSL 3 transport
 
-Use this adapter when a server sends a TLS CertificateRequest or when SCRAM channel binding is required. The pinned Odin core TLS API cannot present a certificate or expose its verified peer certificate. Core TLS remains the default. Neither transport retries in plaintext.
+Use this adapter to present a client certificate or use SCRAM channel binding. Core TLS handles optional certificate requests without a client certificate. The pinned Odin core TLS API cannot present a certificate or expose its verified peer certificate. Core TLS remains the default. Neither transport retries in plaintext.
 
 Load the matching crypto and TLS libraries once from trusted paths. On Windows, pass absolute paths to the OpenSSL 3 DLLs. On Linux, typical system names are `libcrypto.so.3` and `libssl.so.3`. Library selection is application code and cannot be set by a connection string.
 

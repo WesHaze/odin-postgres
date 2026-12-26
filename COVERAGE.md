@@ -3,7 +3,7 @@
 | Area | Implemented | Limits |
 | --- | --- | --- |
 | Connections | Keyword strings, PostgreSQL URIs, PG environment, named services, passfiles, host lists, numeric addresses, target session attributes | [Supported options](conninfo/README.md) only. No LDAP. System-wide services require `PGSYSCONFDIR`. Empty host entries use localhost. |
-| Transport | TCP, Unix-domain sockets on POSIX, PostgreSQL SSLRequest or direct TLS with ALPN, verified TLS with system or custom roots | Local sockets require explicit TLS disablement. Servers requesting client certificates require the optional [OpenSSL 3 adapter](transport/openssl/README.md). |
+| Transport | TCP, Unix-domain sockets on POSIX, PostgreSQL SSLRequest or direct TLS with ALPN, verified TLS with system or custom roots | Local sockets require explicit TLS disablement. Presenting a client certificate requires the optional [OpenSSL 3 adapter](transport/openssl/README.md). |
 | Startup | Protocol 3.0 and 3.2, variable-length cancellation keys, UTF-8, per-host connect deadline, statement and query timeouts | Defaults to 3.0. Request 3.2 explicitly. |
 | Authentication | Authentication policy, trust, SCRAM-SHA-256 with SASLprep, SCRAM-SHA-256-PLUS and client certificates with OpenSSL, opt-in password and legacy MD5 over TLS | SCRAM accepts 4,096 to 1,000,000 iterations. No GSS, SSPI or OAuth. |
 | Queries | Extended and simple protocol, named statements, paged portals, LRU caching, streaming, cancellation, batches, pipeline Sync boundaries | Bind uses a single statement. Simple scripts take trusted SQL. Resumable portals require a transaction. |
@@ -69,7 +69,7 @@ The runner compares Odin's JSON results to this table for every suite it runs. I
 | Offline | `strict_mapping` | [mapping](client/mapping.odin) | Field order, overflow, NULL and cardinality |
 | Offline | `ambiguous_columns` | [mapping](client/mapping.odin) | Duplicate and missing names preserve the original destination |
 | Offline | `invalid_config` | [connection](client/connection.odin) | Invalid host and pool settings |
-| Docker | `authentication` | [SCRAM](client/scram.odin) | Wrong hostname, wrong password SQLSTATE and plaintext login |
+| Docker | `authentication` | [SCRAM](client/scram.odin) | Optional TLS 1.3 client certificate request, wrong hostname, wrong password SQLSTATE and plaintext login |
 | Docker | `untrusted_certificate` | [transport](transport/socket.odin) | Empty trust store rejects the server |
 | Docker | `parameter_round_trip` | [query](client/query.odin) | Verified TLS, SQL-like input, UTF-8, numeric precision, bytea, NULL and empty text |
 | Docker | `statement_boundary` | [query](client/query.odin) | Extended protocol refuses a second statement and accepts the next query |
