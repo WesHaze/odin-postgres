@@ -145,7 +145,7 @@ The runner compares Odin's JSON results to this table for every suite it runs. I
 | Offline | `commit_disconnect` | [implementation](client/transaction.odin) | Drop connection after receiving COMMIT and check lease disposal |
 | Offline | `fragmented_frames` | [implementation](transport/socket.odin) | Reassemble responses written one byte at a time |
 | Offline | `nonblocking_frames` | [client](client/nonblocking.odin) | Fragmented header and payload, exclusive ownership and timeout |
-| Offline | `nonblocking_backpressure` | [transport](transport/nonblocking.odin) | Resume a short send and verify every byte |
+| Offline | `nonblocking_backpressure` | [transport](transport/nonblocking.odin) | Withhold reads until Would_Block, resume and verify every byte |
 | Offline | `stalled_write` | [implementation](transport/deadline.odin) | A paused peer cannot indefinitely block a parameter send |
 | Offline | `connection_strings` | [parse](conninfo/parse.odin) | Quoted fields, URI escapes, IPv6, host lists and invalid options |
 | Offline | `password_matching` | [password](conninfo/password.odin) | First match, wildcards, escaping and CRLF |

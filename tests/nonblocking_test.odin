@@ -7,8 +7,7 @@ import "core:time"
 import pg "postgres:client"
 import wire "postgres:transport"
 
-// No server thread. Leave the receive window full until the first send
-// yields, then alternate both cursors to check for duplication or loss.
+// Withhold reads until the sender actually blocks, then resume both cursors.
 @(test)
 nonblocking_backpressure :: proc(t: ^testing.T) {
 	listener, err := net.listen_tcp({address = net.IP4_Loopback})
@@ -16,7 +15,6 @@ nonblocking_backpressure :: proc(t: ^testing.T) {
 	defer net.close(listener)
 	ep, info := net.bound_endpoint(listener)
 	if !testing.expect(t, info == nil) do return
-	testing.expect(t, net.set_option(listener, .Receive_Buffer_Size, 65536) == nil)
 	s: wire.Socket
 	state := wire.begin_connect(&s, ep)
 	if !testing.expect(t, state != .Failed) do return
@@ -25,8 +23,8 @@ nonblocking_backpressure :: proc(t: ^testing.T) {
 	if !testing.expect(t, accepted == nil) do return
 	peer := wire.Socket{tcp = fd}
 	defer wire.close(&peer)
-	if !testing.expect(t, net.set_blocking(fd, false) == nil && net.set_option(fd, .Receive_Buffer_Size, 65536) == nil) do return
-	testing.expect(t, net.set_option(s.tcp, .Send_Buffer_Size, 8192) == nil)
+	block_err := net.set_blocking(fd, false)
+	if !testing.expectf(t, block_err == nil, "nonblocking peer: %v", block_err) do return
 	start := time.tick_now()
 	for state == .Write && time.tick_since(start) < time.Second do state = wire.finish_connect(&s)
 	if !testing.expect(t, state == .Done) do return
@@ -37,8 +35,12 @@ nonblocking_backpressure :: proc(t: ^testing.T) {
 	defer delete(out)
 	sent, received := 0, 0
 	testing.expect(t, wire.read_step(&peer, out, &received) == .Read && received == 0)
+	// .Again only exhausts the per-step byte budget. .Write means Would_Block.
 	state = wire.write_step(&s, data, &sent)
-	testing.expectf(t, (state == .Write || state == .Again) && sent > 0 && sent < len(data), "progress %v sent %d", state, sent)
+	for state == .Again && time.tick_since(start) < 5*time.Second {
+		state = wire.write_step(&s, data, &sent)
+	}
+	if !testing.expectf(t, state == .Write && sent > 0 && sent < len(data), "progress %v sent %d", state, sent) do return
 	for received < len(data) && time.tick_since(start) < 5*time.Second {
 		r := wire.read_step(&peer, out, &received)
 		if !testing.expect(t, r == .Done || r == .Read || r == .Again) do return
